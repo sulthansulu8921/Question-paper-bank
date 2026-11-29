@@ -6,7 +6,7 @@ const api = axios.create({
 });
 
 api.interceptors.request.use((config) => {
-    const token = useAuthStore.getState().token;
+    const token = useAuthStore.getState().token || localStorage.getItem('token');
     if (token) {
         config.headers.Authorization = `Bearer ${token}`;
     }
@@ -56,15 +56,19 @@ api.interceptors.response.use(
                     const newAccess = refreshResp.data?.access;
                     if (newAccess) {
                         localStorage.setItem('token', newAccess);
+                        useAuthStore.setState({ token: newAccess });
                         originalRequest.headers = originalRequest.headers || {};
                         originalRequest.headers.Authorization = `Bearer ${newAccess}`;
                         return api(originalRequest);
                     }
                 } catch (refreshErr) {
                     console.warn("Token refresh attempt failed:", refreshErr);
+                    localStorage.removeItem('token');
+                    localStorage.removeItem('refresh_token');
+                    useAuthStore.setState({ token: null, user: null });
                 }
             } else if (!isAuthEndpoint) {
-                console.warn("Unauthorized request detected (401). Auto-logout is disabled per configuration to prevent losing unsaved work.");
+                console.warn("Unauthorized request detected (401). Please re-login.");
             }
         }
         return Promise.reject(error);
