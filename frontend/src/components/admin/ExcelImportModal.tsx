@@ -53,12 +53,13 @@ interface ImportSummary {
     error_rows?: (string | ImportErrorItem)[];
 }
 
-export default function ExcelImportModal({ isOpen, onClose, onSuccess }: ExcelImportModalProps) {
+export default function ExcelImportModal({ isOpen, onClose, onSuccess: _onSuccess }: ExcelImportModalProps) {
     const navigate = useNavigate();
     const [downloadingType, setDownloadingType] = useState<string | null>(null);
     const [selectedFile, setSelectedFile] = useState<File | null>(null);
     const [isDragging, setIsDragging] = useState(false);
-    const [importMode, setImportMode] = useState<'verify' | 'direct' | null>(null);
+    const [isUploading, setIsUploading] = useState(false);
+    const [isNavigating, setIsNavigating] = useState(false);
     const [importResult, setImportResult] = useState<ImportSummary | null>(null);
 
     const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -116,12 +117,10 @@ export default function ExcelImportModal({ isOpen, onClose, onSuccess }: ExcelIm
         }
     };
 
-    const [isNavigating, setIsNavigating] = useState(false);
-
-    // Mode A: Import to Verification Workspace (Editable Review & Immediate Opening)
+    // Upload to Verification Batch Workspace & Immediate Open
     const handleImportToVerification = async () => {
         if (!selectedFile) return;
-        setImportMode('verify');
+        setIsUploading(true);
         setImportResult(null);
 
         const formData = new FormData();
@@ -153,39 +152,7 @@ export default function ExcelImportModal({ isOpen, onClose, onSuccess }: ExcelIm
                 error_rows: data?.error_rows || []
             });
         } finally {
-            setImportMode(null);
-        }
-    };
-
-    // Mode B: Direct Bulk Publish
-    const handleDirectBulkImport = async () => {
-        if (!selectedFile) return;
-        setImportMode('direct');
-        setImportResult(null);
-
-        const formData = new FormData();
-        formData.append('file', selectedFile);
-
-        try {
-            const resp = await api.post('/materials/questions/import-excel/', formData, {
-                headers: { 'Content-Type': 'multipart/form-data' }
-            });
-            setImportResult({
-                ...resp.data,
-                isVerificationBatch: false
-            });
-            if (resp.data?.success) {
-                onSuccess();
-            }
-        } catch (err: any) {
-            const data = err?.response?.data;
-            setImportResult({
-                success: false,
-                message: data?.error || data?.message || 'Excel import failed. Please check your file format.',
-                error_rows: data?.error_rows || []
-            });
-        } finally {
-            setImportMode(null);
+            setIsUploading(false);
         }
     };
 
@@ -247,10 +214,10 @@ export default function ExcelImportModal({ isOpen, onClose, onSuccess }: ExcelIm
                         </div>
                         <div>
                             <h2 style={{ margin: 0, fontSize: '1.35rem', fontWeight: 800, color: '#0f172a' }}>
-                                Excel Question Import Working Model
+                                Excel Question Import & Verification
                             </h2>
                             <p style={{ margin: '0.15rem 0 0', fontSize: '0.85rem', color: '#64748b' }}>
-                                Full working model supporting 3 question formats with pre-filled templates
+                                Upload questions, review & edit online in the workspace, and bulk publish after approval
                             </p>
                         </div>
                     </div>
@@ -590,7 +557,7 @@ export default function ExcelImportModal({ isOpen, onClose, onSuccess }: ExcelIm
                             )}
                         </div>
 
-                        {/* Action Buttons: Verification Model vs Direct Bulk Publish */}
+                        {/* Action Buttons: Verification & Approval Workspace */}
                         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', marginTop: '1rem', gap: '0.75rem', flexWrap: 'wrap' }}>
                             {selectedFile && (
                                 <button
@@ -609,77 +576,63 @@ export default function ExcelImportModal({ isOpen, onClose, onSuccess }: ExcelIm
                                 </button>
                             )}
 
-                            {/* Secondary: Direct Bulk Publish */}
-                            <button
-                                onClick={handleDirectBulkImport}
-                                disabled={!selectedFile || importMode !== null}
-                                title="Instantly insert questions into the live database without editable verification"
-                                style={{
-                                    background: '#ffffff',
-                                    color: selectedFile && importMode === null ? '#334155' : '#94a3b8',
-                                    border: `1px solid ${selectedFile && importMode === null ? '#cbd5e1' : '#e2e8f0'}`,
-                                    borderRadius: '8px',
-                                    padding: '0.65rem 1rem',
-                                    fontSize: '0.825rem',
-                                    fontWeight: 600,
-                                    cursor: selectedFile && importMode === null ? 'pointer' : 'not-allowed',
-                                    display: 'flex',
-                                    alignItems: 'center',
-                                    gap: '0.45rem',
-                                    transition: 'all 0.2s'
-                                }}
-                            >
-                                {importMode === 'direct' ? (
-                                    <>
-                                        <Loader2 size={15} className="spin" />
-                                        <span>Publishing Directly...</span>
-                                    </>
-                                ) : (
-                                    <>
-                                        <Upload size={15} color="#475569" />
-                                        <span>Direct Bulk Publish</span>
-                                    </>
-                                )}
-                            </button>
-
                             {/* Primary: Import to Verification Workspace & Immediate Open */}
                             <button
                                 onClick={handleImportToVerification}
-                                disabled={!selectedFile || importMode !== null || isNavigating}
+                                disabled={!selectedFile || isUploading || isNavigating}
                                 title="Upload and open directly in the Approval & Verification Workspace to inspect questions, tables, and verify before publishing"
                                 style={{
-                                    background: selectedFile && importMode === null && !isNavigating ? 'linear-gradient(135deg, #4f46e5 0%, #7c3aed 100%)' : '#e2e8f0',
-                                    color: selectedFile && importMode === null && !isNavigating ? '#ffffff' : '#94a3b8',
+                                    background: selectedFile && !isUploading && !isNavigating ? 'linear-gradient(135deg, #4f46e5 0%, #7c3aed 100%)' : '#e2e8f0',
+                                    color: selectedFile && !isUploading && !isNavigating ? '#ffffff' : '#94a3b8',
                                     border: 'none',
                                     borderRadius: '8px',
-                                    padding: '0.65rem 1.35rem',
-                                    fontSize: '0.875rem',
+                                    padding: '0.75rem 1.6rem',
+                                    fontSize: '0.925rem',
                                     fontWeight: 700,
-                                    cursor: selectedFile && importMode === null && !isNavigating ? 'pointer' : 'not-allowed',
+                                    cursor: selectedFile && !isUploading && !isNavigating ? 'pointer' : 'not-allowed',
                                     display: 'flex',
                                     alignItems: 'center',
-                                    gap: '0.5rem',
-                                    boxShadow: selectedFile && importMode === null && !isNavigating ? '0 4px 12px rgba(79, 70, 229, 0.35)' : 'none',
+                                    gap: '0.55rem',
+                                    boxShadow: selectedFile && !isUploading && !isNavigating ? '0 4px 14px rgba(79, 70, 229, 0.4)' : 'none',
                                     transition: 'all 0.2s'
                                 }}
                             >
-                                {importMode === 'verify' ? (
+                                {isUploading ? (
                                     <>
-                                        <Loader2 size={16} className="spin" />
+                                        <Loader2 size={17} className="spin" />
                                         <span>Parsing Questions & Creating Batch...</span>
                                     </>
                                 ) : isNavigating ? (
                                     <>
-                                        <Loader2 size={16} className="spin" />
+                                        <Loader2 size={17} className="spin" />
                                         <span>Opening Approval Workspace...</span>
                                     </>
                                 ) : (
                                     <>
-                                        <Sparkles size={16} />
+                                        <Sparkles size={17} />
                                         <span>Upload & Open Approval Workspace &rarr;</span>
                                     </>
                                 )}
                             </button>
+                        </div>
+
+                        {/* Verification Guarantee Notice */}
+                        <div style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: '0.5rem',
+                            marginTop: '0.75rem',
+                            padding: '0.65rem 0.85rem',
+                            background: '#f8fafc',
+                            borderRadius: '8px',
+                            border: '1px solid #e2e8f0',
+                            fontSize: '0.8rem',
+                            color: '#475569'
+                        }}>
+                            <CheckCircle size={15} color="#10b981" style={{ flexShrink: 0 }} />
+                            <span>
+                                <strong>Verification Guaranteed:</strong> Uploaded questions are NOT published directly to the live Question Bank. They will open in the interactive workspace for online review, table inspection, and editing before you click Bulk Publish.
+                            </span>
                         </div>
                     </div>
 

@@ -340,14 +340,15 @@ export default function AdminQuestionBank() {
                         <span>{exporting ? 'Exporting...' : 'Export Excel'}</span>
                     </button>
 
-                    {/* Import Excel Working Model */}
+                    {/* Import Excel */}
                     <button
                         className="secondary-btn flex-center gap-sm"
                         onClick={() => setIsExcelModalOpen(true)}
                         style={{ background: '#f5f3ff', borderColor: '#7c3aed', color: '#7c3aed', fontWeight: 700 }}
+                        title="Upload Excel to review, verify questions and tables online, and bulk publish"
                     >
                         <Upload size={18} />
-                        <span>Import Excel (3 Models)</span>
+                        <span>Import Excel</span>
                     </button>
 
                     {/* AI Dual-PDF Import (Secondary) */}

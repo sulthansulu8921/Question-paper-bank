@@ -926,7 +926,7 @@ export default function AdminAIQuestionImport() {
         const justSaved = locState.justSavedFromManual;
         const savedQNum = locState.savedQuestionNumber;
 
-        if (viewMode === 'upload' && (targetBatchId || targetJobId)) {
+        if ((targetBatchId || targetJobId) && (viewMode !== 'workspace' || (targetBatchId && activeBatch?.id !== targetBatchId))) {
             const restoreWorkspace = async () => {
                 try {
                     if (targetBatchId) {
