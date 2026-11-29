@@ -395,7 +395,13 @@ class SubjectiveQuestionViewSet(viewsets.ModelViewSet):
 
     @action(detail=False, methods=['post'], url_path='bulk-delete')
     def bulk_delete(self, request):
-        if not (request.user and request.user.is_authenticated and (request.user.is_staff or request.user.is_superuser)):
+        user = request.user
+        has_perm = bool(user and user.is_authenticated and (
+            user.is_superuser or 
+            getattr(user, 'is_staff', False) or
+            getattr(user, 'role', '') in ['SUPER_ADMIN', 'QUESTION_ADMIN', 'INSTITUTION_ADMIN', 'ADMIN']
+        ))
+        if not has_perm:
             return Response({'error': 'You do not have permission to delete questions.'}, status=status.HTTP_403_FORBIDDEN)
 
         ids = request.data.get('ids', [])

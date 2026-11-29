@@ -17,12 +17,19 @@ if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
     }
   });
 
-  window.addEventListener('load', () => {
-    navigator.serviceWorker.getRegistration().then(reg => {
-      if (reg) {
+  const checkUpdates = () => {
+    navigator.serviceWorker.getRegistrations().then(registrations => {
+      for (const reg of registrations) {
         reg.update();
       }
-    });
+    }).catch(() => {});
+  };
+
+  window.addEventListener('load', checkUpdates);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      checkUpdates();
+    }
   });
 }
 
