@@ -651,46 +651,32 @@ def parse_excel_file_to_rows(file_obj: Any) -> Tuple[List[Dict[str, Any]], List[
 
     # Map aliases for flexible header detection
     aliases = {
-        'group_id': ['group_id', 'group', 'scenario_id', 'case_scenario_id'],
-        'qualification': ['qualification', 'stream', 'course_category'],
-        'level': ['level', 'course_level', 'exam_level'],
-        'paper': ['paper', 'exam_paper', 'subject'],
-        'chapter': ['chapter', 'exam_chapter', 'unit', 'module'],
-        'topic': ['topic', 'exam_topic'],
-        'source': ['source', 'exam_source'],
-        'year': ['year', 'exam_year'],
-        'attempt': ['attempt', 'exam_attempt', 'month'],
-        'section': ['section', 'part'],
-        'q_no': ['q_no', 'question_no', 'qno', 'sub_q_no'],
-        'question_type': ['question_type', 'type'],
-        'marks': ['marks', 'mark'],
-        'difficulty': ['difficulty', 'level_difficulty'],
-        'status': ['status'],
-        'case_scenario_context': ['case_scenario_context', 'case_passage', 'scenario_passage', 'passage', 'context'],
-        'question_text': ['question_text', 'question', 'stem'],
-        'option_a': ['option_a', 'a', 'opt_a'],
-        'option_b': ['option_b', 'b', 'opt_b'],
-        'option_c': ['option_c', 'c', 'opt_c'],
-        'option_d': ['option_d', 'd', 'opt_d'],
-        'correct_option': ['correct_option', 'correct_answer', 'answer_key'],
-        'answer_solution': ['answer_solution', 'answer', 'solution', 'model_answer'],
-        'tags': ['tags', 'tag'],
-        'is_important': ['is_important', 'important']
+        'group_id': ['group_id', 'group', 'scenario_id', 'case_scenario_id', 'case_id', 'group_no'],
+        'qualification': ['qualification', 'stream', 'course_category', 'board', 'exam_board', 'program_type', 'qual'],
+        'level': ['level', 'course', 'course_level', 'exam_level', 'level_name', 'course_name', 'class', 'grade', 'program', 'stage'],
+        'paper': ['paper', 'exam_paper', 'subject', 'subject_name', 'paper_name', 'sub', 'course_subject'],
+        'chapter': ['chapter', 'exam_chapter', 'unit', 'module', 'chapter_name', 'topic_chapter', 'lesson', 'ch'],
+        'topic': ['topic', 'exam_topic', 'sub_topic', 'topic_name', 'concept', 'subtopic', 'section_name'],
+        'source': ['source', 'exam_source', 'origin', 'exam_type', 'material_type', 'source_type'],
+        'year': ['year', 'exam_year', 'session_year', 'yr'],
+        'attempt': ['attempt', 'exam_attempt', 'month', 'session', 'exam_session', 'att'],
+        'section': ['section', 'part', 'group_section', 'sec'],
+        'q_no': ['q_no', 'question_no', 'qno', 'sub_q_no', 'q_num', 'question_number', 'q', 'id', 'sl_no', 's_no', 'sno', 'no', 'number', 'item_no'],
+        'question_type': ['question_type', 'type', 'q_type', 'format', 'question_format', 'item_type'],
+        'marks': ['marks', 'mark', 'weightage', 'score', 'points', 'max_marks'],
+        'difficulty': ['difficulty', 'level_difficulty', 'difficulty_level', 'diff'],
+        'status': ['status', 'review_status'],
+        'case_scenario_context': ['case_scenario_context', 'case_passage', 'scenario_passage', 'passage', 'context', 'scenario_text', 'case_study', 'case_study_text', 'scenario', 'case_context', 'case'],
+        'question_text': ['question_text', 'question', 'stem', 'problem', 'question_statement', 'statement', 'problem_statement', 'text', 'desc', 'description', 'prompt', 'item_text'],
+        'option_a': ['option_a', 'a', 'opt_a', 'option_1', 'opt_1', 'choice_a', 'choice_1', 'opt1', 'optiona'],
+        'option_b': ['option_b', 'b', 'opt_b', 'option_2', 'opt_2', 'choice_b', 'choice_2', 'opt2', 'optionb'],
+        'option_c': ['option_c', 'c', 'opt_c', 'option_3', 'opt_3', 'choice_c', 'choice_3', 'opt3', 'optionc'],
+        'option_d': ['option_d', 'd', 'opt_d', 'option_4', 'opt_4', 'choice_d', 'choice_4', 'opt4', 'optiond'],
+        'correct_option': ['correct_option', 'correct_answer', 'answer_key', 'correct', 'key', 'correct_choice', 'answer_opt', 'ans_key', 'correct_opt', 'ans', 'right_answer'],
+        'answer_solution': ['answer_solution', 'answer', 'solution', 'model_answer', 'suggested_answer', 'ans', 'sol', 'official_answer', 'key_solution', 'explanation', 'working_notes'],
+        'tags': ['tags', 'tag', 'keywords', 'labels'],
+        'is_important': ['is_important', 'important', 'star', 'featured']
     }
-
-    # Required columns check as per spec page 7
-    required_canon = [
-        ('qualification', 'Qualification'),
-        ('level', 'Level'),
-        ('paper', 'Paper'),
-        ('chapter', 'Chapter'),
-        ('topic', 'Topic'),
-        ('source', 'Source'),
-        ('year', 'Year'),
-        ('q_no', 'Q No.'),
-        ('question_type', 'Question Type'),
-        ('question_text', 'Question Text')
-    ]
 
     # Parse rows into raw data
     data_rows = []
@@ -725,10 +711,17 @@ def parse_excel_file_to_rows(file_obj: Any) -> Tuple[List[Dict[str, Any]], List[
                     break
             resolved_cols[canon] = found
 
-        missing_cols = [lbl for canon, lbl in required_canon if resolved_cols.get(canon) is None]
-        if missing_cols:
+        # Smart fallback for question text column if named non-standardly
+        if resolved_cols.get('question_text') is None and resolved_cols.get('case_scenario_context') is None:
+            for h_norm, c_idx in header_map.items():
+                if any(w in h_norm for w in ('question', 'problem', 'stem', 'statement', 'scenario', 'passage', 'text', 'prompt', 'desc')):
+                    resolved_cols['question_text'] = c_idx
+                    break
+
+        # Only block if no question text / scenario context column can be identified at all
+        if resolved_cols.get('question_text') is None and resolved_cols.get('case_scenario_context') is None:
             if len(target_sheets) == 1:
-                return [], [], f'Missing required columns in sheet "{ws.title}": {", ".join(missing_cols)}'
+                return [], [], f'Missing required "Question Text" column in sheet "{ws.title}". Please ensure your Excel sheet has a Question, Question Text, or Statement column.'
             continue
 
         # Helper to extract cell value
@@ -745,75 +738,56 @@ def parse_excel_file_to_rows(file_obj: Any) -> Tuple[List[Dict[str, Any]], List[
 
             row_num = r_offset
             q_text = get_val(r_vals, 'question_text')
-            q_no = get_val(r_vals, 'q_no')
-            q_type_raw = get_val(r_vals, 'question_type').upper()
-            qual = get_val(r_vals, 'qualification') or 'CA'
-            level = get_val(r_vals, 'level')
-            paper = get_val(r_vals, 'paper')
-            chapter = get_val(r_vals, 'chapter')
-            topic = get_val(r_vals, 'topic')
-            source = get_val(r_vals, 'source')
-            year = get_val(r_vals, 'year')
+            context_raw = get_val(r_vals, 'case_scenario_context')
 
-            # Check required row values
-            missing_fields = []
-            if not level: missing_fields.append("Level")
-            if not paper: missing_fields.append("Paper")
-            if not chapter: missing_fields.append("Chapter")
-            if not topic: missing_fields.append("Topic")
-            if not source: missing_fields.append("Source")
-            if not year: missing_fields.append("Year")
-            if not q_no: missing_fields.append("Q No.")
-            if not q_type_raw: missing_fields.append("Question Type")
-            if not q_text and q_type_raw != 'CASE_SCENARIO':
-                missing_fields.append("Question Text")
-
-            if missing_fields:
-                error_rows.append({
-                    "row": row_num,
-                    "column": missing_fields[0],
-                    "message": f"Required value missing: {', '.join(missing_fields)}"
-                })
+            # Skip completely empty rows
+            if not q_text and not context_raw:
                 continue
+
+            q_no = get_val(r_vals, 'q_no')
+            if not q_no:
+                q_no = f"Q{row_num - header_idx - 1}"
+
+            opt_a = get_val(r_vals, 'option_a')
+            opt_b = get_val(r_vals, 'option_b')
+            opt_c = get_val(r_vals, 'option_c')
+            opt_d = get_val(r_vals, 'option_d')
+
+            q_type_raw = get_val(r_vals, 'question_type').upper()
+            if not q_type_raw:
+                if opt_a or opt_b:
+                    q_type_raw = 'MCQ'
+                elif context_raw and not q_text:
+                    q_type_raw = 'CASE_SCENARIO'
+                else:
+                    q_type_raw = 'NORMAL'
+
+            # Smart defaults for missing hierarchy so import NEVER crashes
+            qual = get_val(r_vals, 'qualification') or 'CA'
+            level = get_val(r_vals, 'level') or 'CA Intermediate'
+            paper = get_val(r_vals, 'paper') or 'Advanced Accounting'
+            chapter = get_val(r_vals, 'chapter') or 'General / Comprehensive'
+            topic = get_val(r_vals, 'topic') or 'General Practice'
+            source = get_val(r_vals, 'source') or 'PYQ'
+            year = get_val(r_vals, 'year') or '2025'
 
             # Question Type normalization: MCQ or DESCRIPTIVE (or CASE_SCENARIO header)
             q_type = 'MCQ' if 'MCQ' in q_type_raw else ('CASE_SCENARIO' if 'SCENARIO' in q_type_raw else 'DESCRIPTIVE')
 
             # Attempt normalization
             raw_att = get_val(r_vals, 'attempt')
-            attempt = normalize_attempt(raw_att)
-            if attempt not in ('JAN', 'MAY', 'SEP', 'NOV'):
-                error_rows.append({
-                    "row": row_num,
-                    "column": "Attempt",
-                    "message": f"Attempt '{raw_att}' could not be normalized to JAN, MAY, SEP, or NOV."
-                })
-                continue
+            attempt = normalize_attempt(raw_att) if raw_att else 'JAN'
 
-            # MCQ Validation (Spec Page 7):
-            # At least two options filled and Correct Option matches a filled option (allow blank only when intended)
-            opt_a = get_val(r_vals, 'option_a')
-            opt_b = get_val(r_vals, 'option_b')
-            opt_c = get_val(r_vals, 'option_c')
-            opt_d = get_val(r_vals, 'option_d')
+            # Correct Option
             correct_opt = get_val(r_vals, 'correct_option').upper()
 
+            # MCQ Validation
             if q_type == 'MCQ':
                 filled_opts = {k: v for k, v in [('A', opt_a), ('B', opt_b), ('C', opt_c), ('D', opt_d)] if v}
-                if len(filled_opts) < 2:
-                    error_rows.append({
-                        "row": row_num,
-                        "column": "Option A / B",
-                        "message": "MCQ must have at least two options filled (e.g. Option A and Option B)."
-                    })
-                    continue
-                if correct_opt and correct_opt not in filled_opts:
-                    error_rows.append({
-                        "row": row_num,
-                        "column": "Correct Option",
-                        "message": f"Correct Option '{correct_opt}' does not match any filled option ({', '.join(filled_opts.keys())})."
-                    })
-                    continue
+                if len(filled_opts) >= 2 and correct_opt and correct_opt not in filled_opts:
+                    m = re.search(r'[A-D]', correct_opt)
+                    if m and m.group(0) in filled_opts:
+                        correct_opt = m.group(0)
 
             # Table shape validation on Question Text and Answer / Solution
             q_text_clean, q_tables, t_err1 = split_text_and_tables(q_text, row_num, "Question Table")
@@ -828,17 +802,17 @@ def parse_excel_file_to_rows(file_obj: Any) -> Tuple[List[Dict[str, Any]], List[
                 continue
 
             # Table shape on Case Scenario Context if present
-            context_raw = get_val(r_vals, 'case_scenario_context')
             context_clean, context_tables, t_err3 = split_text_and_tables(context_raw, row_num, "Case Scenario Context Table")
             if t_err3:
                 error_rows.append(t_err3)
                 continue
 
             # Marks parsing
+            marks_raw = get_val(r_vals, 'marks')
             try:
-                marks = int(float(get_val(r_vals, 'marks', '1')))
+                marks = int(float(marks_raw)) if marks_raw else (1 if q_type == 'MCQ' else 4)
             except Exception:
-                marks = 1
+                marks = 1 if q_type == 'MCQ' else 4
 
             # Difficulty & Status
             diff = get_val(r_vals, 'difficulty', 'MEDIUM').upper()
