@@ -935,23 +935,32 @@ export default function AdminAIQuestionImport() {
                             api.get(`/materials/import-batches/${targetBatchId}/payload/`).catch(() => ({ data: {} }))
                         ]);
                         const fullBatch = res.data;
-                        const payload = payloadRes.data?.payload || fullBatch.batch_payload || fullBatch.extracted_payload || {};
+                        let payload = payloadRes.data?.payload || fullBatch.batch_payload || fullBatch.extracted_payload || {};
+                        if (!payload.sections && fullBatch.jobs && fullBatch.jobs.length > 0) {
+                            try {
+                                const jobDetail = (await api.get(`/materials/import-jobs/${fullBatch.jobs[0].id}/`)).data;
+                                if (jobDetail?.extracted_payload?.sections) {
+                                    payload = jobDetail.extracted_payload;
+                                }
+                            } catch {}
+                        }
                         fullBatch.batch_payload = payload;
                         fullBatch.extracted_payload = payload;
+                        const isExcel = (fullBatch.name?.toLowerCase().includes('.xls') || fullBatch.name?.toLowerCase().includes('excel') || !fullBatch.documents?.length);
                         setActiveBatch(fullBatch);
                         setActiveJob({
                             id: fullBatch.id,
                             status: fullBatch.status,
-                            stage_label: fullBatch.stage_label,
-                            progress_percent: fullBatch.progress_percent,
+                            stage_label: fullBatch.stage_label || 'Verification Batch Ready',
+                            progress_percent: fullBatch.progress_percent || 100,
                             ca_level: fullBatch.ca_level,
                             exam_session: fullBatch.exam_session,
                             exam_year: fullBatch.exam_year,
                             source: fullBatch.source,
-                            question_pdf_filename: fullBatch.documents?.[0]?.filename || 'Batch Documents',
+                            question_pdf_filename: fullBatch.documents?.[0]?.filename || fullBatch.name || 'Batch Documents',
                             question_pdf_url: fullBatch.documents?.[0]?.file_url,
-                            ai_provider: 'Google Gemini',
-                            model_used: fullBatch.model_used || 'Gemini 3.0 Flash',
+                            ai_provider: isExcel ? 'Excel Direct Parser (Lossless Tables)' : 'Google Gemini',
+                            model_used: fullBatch.model_used || (isExcel ? 'Excel v3.2 Engine' : 'Gemini 3.0 Flash'),
                             total_input_tokens: fullBatch.total_input_tokens || 0,
                             total_output_tokens: fullBatch.total_output_tokens || 0,
                             estimated_cost_usd: fullBatch.estimated_cost_usd || 0,
@@ -961,22 +970,26 @@ export default function AdminAIQuestionImport() {
                             created_at: fullBatch.created_at
                         });
                         setViewMode('workspace');
-                        if (selectedQId) {
-                            setSelectedQuestionId(selectedQId);
+                        const firstQId = selectedQId || payload?.sections?.[0]?.questions?.[0]?.question_id;
+                        if (firstQId) {
+                            setSelectedQuestionId(firstQId);
+                            setActiveSubQuestionIdx(0);
                         }
                         if (justSaved) {
-                            showToast(`✓ Question ${savedQNum ? `Q${savedQNum}` : ''} saved & updated in AI batch! Ready to continue.`);
+                            showToast(`✓ Question ${savedQNum ? `Q${savedQNum}` : ''} saved & updated in batch! Ready to continue.`);
                         }
                     } else if (targetJobId) {
                         const res = await api.get(`/materials/import-jobs/${targetJobId}/`);
                         const job = res.data;
                         setActiveJob(job);
                         setViewMode('workspace');
-                        if (selectedQId) {
-                            setSelectedQuestionId(selectedQId);
+                        const firstQId = selectedQId || job?.extracted_payload?.sections?.[0]?.questions?.[0]?.question_id;
+                        if (firstQId) {
+                            setSelectedQuestionId(firstQId);
+                            setActiveSubQuestionIdx(0);
                         }
                         if (justSaved) {
-                            showToast(`✓ Question ${savedQNum ? `Q${savedQNum}` : ''} saved & updated in AI batch! Ready to continue.`);
+                            showToast(`✓ Question ${savedQNum ? `Q${savedQNum}` : ''} saved & updated in batch! Ready to continue.`);
                         }
                     }
                 } catch (err) {
@@ -1729,6 +1742,33 @@ export default function AdminAIQuestionImport() {
         return allNavItems.filter(item => item.badgeType === 'PROBLEM' || item.badgeType === 'DESCRIPTIVE').length;
     }, [allNavItems]);
 
+    const isExcelBatch = useMemo(() => {
+        if (activeBatch) {
+            const name = (activeBatch.name || '').toLowerCase();
+            const docName = (activeBatch.documents?.[0]?.filename || '').toLowerCase();
+            return name.includes('.xls') || name.includes('excel') || docName.includes('.xls') || !activeBatch.documents?.length;
+        }
+        if (activeJob) {
+            const docName = (activeJob.question_pdf_filename || '').toLowerCase();
+            return docName.includes('.xls') || (activeJob.ai_provider || '').toLowerCase().includes('excel');
+        }
+        return false;
+    }, [activeBatch, activeJob]);
+
+    const totalTablesCount = useMemo(() => {
+        let count = 0;
+        allQuestions.forEach(q => {
+            if (q.table_data || q.structured_table || q.scenario_table_data) count++;
+            if (q.matched_answer?.structured_table || q.matched_answer?.answer_table_data || q.official_answer?.structured_table || q.official_answer?.answer_table_data) count++;
+            const subList = q.subquestions || q.sub_questions || [];
+            subList.forEach((sq: any) => {
+                if (sq.table_data || sq.structured_table) count++;
+                if (sq.matched_answer?.structured_table || sq.matched_answer?.answer_table_data || sq.official_answer?.structured_table || sq.official_answer?.answer_table_data) count++;
+            });
+        });
+        return count;
+    }, [allQuestions]);
+
     const handleSetQTypeFilter = (filter: 'ALL' | 'MCQ' | 'SCENARIO' | 'DESCRIPTIVE') => {
         setQTypeFilter(filter);
         if (filter === 'ALL') return;
@@ -2317,18 +2357,32 @@ export default function AdminAIQuestionImport() {
 
     // Approve All
     const handleApproveAll = async () => {
-        if (!activeJob) return;
+        if (!activeJob && !activeBatch) return;
         try {
-            const resp = await api.post(`/materials/import-jobs/${activeJob.id}/approve/`, { approve_all: true });
+            if (activeBatch) {
+                await api.post(`/materials/import-batches/${activeBatch.id}/approve/`, { approve_all: true });
+            } else if (activeJob) {
+                await api.post(`/materials/import-jobs/${activeJob.id}/approve/`, { approve_all: true });
+            }
             // update local state
-            const payload = JSON.parse(JSON.stringify(activeJob.extracted_payload));
+            const payload = JSON.parse(JSON.stringify(activeJob?.extracted_payload || activeBatch?.extracted_payload || activeBatch?.batch_payload || {}));
             for (const sec of payload.sections || []) {
                 for (const q of sec.questions || []) {
                     q.is_approved = true;
+                    if (q.subquestions && Array.isArray(q.subquestions)) {
+                        for (const sq of q.subquestions) {
+                            sq.is_approved = true;
+                        }
+                    }
                 }
             }
-            setActiveJob({ ...activeJob, extracted_payload: payload });
-            showToast(resp.data.message || 'All questions approved for publishing!');
+            if (activeJob) {
+                setActiveJob(prev => prev ? { ...prev, extracted_payload: payload } : null);
+            }
+            if (activeBatch) {
+                setActiveBatch(prev => prev ? { ...prev, extracted_payload: payload, batch_payload: payload } : null);
+            }
+            showToast('✓ All questions approved for publishing!');
         } catch (err: any) {
             showToast(err.response?.data?.error || 'Failed to approve questions.');
         }
@@ -2360,13 +2414,80 @@ export default function AdminAIQuestionImport() {
         }
     };
 
+    // One-Click: Approve & Publish All Questions
+    const handlePublishAll = async () => {
+        if (!activeBatch && !activeJob) return;
+        if (!window.confirm(`Are you sure you want to approve and publish all ${allQuestions.length} questions to the live Question Bank?`)) {
+            return;
+        }
+
+        setIsPublishing(true);
+        try {
+            // 1. Mark all questions approved locally
+            const payloadToSave = JSON.parse(JSON.stringify(activeJob?.extracted_payload || activeBatch?.extracted_payload || activeBatch?.batch_payload || {}));
+            for (const sec of payloadToSave.sections || []) {
+                for (const q of sec.questions || []) {
+                    q.is_approved = true;
+                    if (q.subquestions && Array.isArray(q.subquestions)) {
+                        for (const sq of q.subquestions) {
+                            sq.is_approved = true;
+                        }
+                    }
+                }
+            }
+
+            // 2. Persist draft changes & trigger publish
+            if (activeBatch) {
+                await api.put(`/materials/import-batches/${activeBatch.id}/payload/`, { payload: payloadToSave });
+                await api.post(`/materials/import-batches/${activeBatch.id}/approve/`, { approve_all: true });
+                const resp = await api.post(`/materials/import-batches/${activeBatch.id}/publish/`, { approved_only: false });
+                const count = resp.data.published_count || allQuestions.length;
+                showToast(`🎉 ${count} questions successfully published to Question Bank!`);
+                const updated = (await api.get(`/materials/import-batches/${activeBatch.id}/`)).data;
+                setActiveBatch(updated);
+            } else if (activeJob) {
+                await api.put(`/materials/import-jobs/${activeJob.id}/payload/`, { payload: payloadToSave });
+                await api.post(`/materials/import-jobs/${activeJob.id}/approve/`, { approve_all: true });
+                const resp = await api.post(`/materials/import-jobs/${activeJob.id}/publish/`, { approved_only: false });
+                const count = resp.data.published_count || allQuestions.length;
+                showToast(`🎉 ${count} questions successfully published!`);
+                const updated = (await api.get(`/materials/import-jobs/${activeJob.id}/`)).data;
+                setActiveJob(updated);
+            }
+
+            // 3. Update local state
+            if (activeJob) {
+                setActiveJob(prev => prev ? { ...prev, extracted_payload: payloadToSave } : null);
+            }
+            if (activeBatch) {
+                setActiveBatch(prev => prev ? { ...prev, extracted_payload: payloadToSave, batch_payload: payloadToSave } : null);
+            }
+
+            // 4. Redirect cleanly to Question Bank
+            setTimeout(() => navigate('/admin/questions'), 1500);
+        } catch (err: any) {
+            console.error('Publish error:', err);
+            const errData = err.response?.data;
+            const errMsg = (errData && typeof errData === 'object'
+                ? (errData.error || errData.message || 'Publishing failed.')
+                : (typeof errData === 'string' ? errData : null))
+                || err.message
+                || 'Publishing failed.';
+            showToast(`Publish Error: ${errMsg}`);
+        } finally {
+            setIsPublishing(false);
+        }
+    };
+
     // Publish to Live Database
     const handlePublish = async () => {
         if (!activeBatch && !activeJob) return;
         const approvedQuestions = allQuestions.filter(q => q.is_approved);
         const approvedCount = approvedQuestions.length;
         if (approvedCount === 0) {
-            showToast('Please approve at least one question before publishing.');
+            if (window.confirm(`No questions are individually marked as approved yet. Would you like to approve and publish all ${allQuestions.length} questions to the Question Bank?`)) {
+                return handlePublishAll();
+            }
             return;
         }
 
@@ -2418,7 +2539,7 @@ export default function AdminAIQuestionImport() {
                 const updated = (await api.get(`/materials/import-jobs/${activeJob.id}/`)).data;
                 setActiveJob(updated);
             }
-            setTimeout(() => navigate('/admin/questions'), 2000);
+            setTimeout(() => navigate('/admin/questions'), 1500);
         } catch (err: any) {
             console.error('Publish error:', err);
             showToast(err.response?.data?.error || 'Publishing failed. Please check validation errors.');
@@ -3298,12 +3419,17 @@ export default function AdminAIQuestionImport() {
                     {/* Top Workspace Stats Bar */}
                     <div className="ai-workspace-topbar">
                         <div className="ai-metrics-group">
-                            {activeBatch && (
+                            {isExcelBatch ? (
+                                <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.45rem', background: '#dcfce7', color: '#15803d', fontSize: '0.8rem', fontWeight: 800, padding: '0.3rem 0.75rem', borderRadius: '6px', border: '1px solid #86efac' }}>
+                                    <FileSpreadsheet size={16} />
+                                    <span>Excel Approval Workspace: {activeBatch?.name || activeJob?.question_pdf_filename || 'Excel Import'}</span>
+                                </div>
+                            ) : activeBatch ? (
                                 <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.4rem', background: '#ede9fe', color: '#6d28d9', fontSize: '0.785rem', fontWeight: 800, padding: '0.25rem 0.65rem', borderRadius: '6px', border: '1px solid #ddd6fe' }}>
                                     <Layers size={14} />
                                     <span>Batch: {activeBatch.name}</span>
                                 </div>
-                            )}
+                            ) : null}
                             <div className="ai-metric-item">
                                 <Database size={16} color="#6366f1" />
                                 <span>Total: <strong>{allQuestions.length}</strong></span>
@@ -3312,6 +3438,12 @@ export default function AdminAIQuestionImport() {
                                 <CheckCircle2 size={16} color="#10b981" />
                                 <span>Approved: <strong>{allQuestions.filter(q => q.is_approved).length}</strong></span>
                             </div>
+                            {totalTablesCount > 0 && (
+                                <div className="ai-metric-item" style={{ background: '#f0fdf4', borderColor: '#bbf7d0', color: '#15803d' }}>
+                                    <FileSpreadsheet size={15} color="#16a34a" />
+                                    <span>Tables: <strong>{totalTablesCount}</strong></span>
+                                </div>
+                            )}
                             <div className="ai-metric-item" style={{ cursor: 'pointer' }} onClick={() => handleSetQTypeFilter('MCQ')}>
                                 <span style={{ fontSize: '0.85rem' }}>🎯</span>
                                 <span>MCQs: <strong>{mcqCount}</strong></span>
@@ -3324,18 +3456,22 @@ export default function AdminAIQuestionImport() {
                                 <span style={{ fontSize: '0.85rem' }}>📝</span>
                                 <span>Problems: <strong>{descriptiveCount}</strong></span>
                             </div>
-                            <div className="ai-metric-item">
-                                <Clock size={16} color="#64748b" />
-                                <span>Time: <strong>{activeJob.processing_time_seconds || 0}s</strong></span>
-                            </div>
-                            <div className="ai-metric-item">
-                                <DollarSign size={16} color="#10b981" />
-                                <span>Est. Cost: <strong>${(activeJob.estimated_cost_usd || 0).toFixed(4)}</strong></span>
-                            </div>
+                            {!isExcelBatch && (
+                                <>
+                                    <div className="ai-metric-item">
+                                        <Clock size={16} color="#64748b" />
+                                        <span>Time: <strong>{activeJob.processing_time_seconds || 0}s</strong></span>
+                                    </div>
+                                    <div className="ai-metric-item">
+                                        <DollarSign size={16} color="#10b981" />
+                                        <span>Est. Cost: <strong>${(activeJob.estimated_cost_usd || 0).toFixed(4)}</strong></span>
+                                    </div>
+                                </>
+                            )}
                         </div>
 
                         <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
-                            {(activeDoc?.file_url || activeJob?.question_pdf_url) && (
+                            {!isExcelBatch && (activeDoc?.file_url || activeJob?.question_pdf_url) && (
                                 <a
                                     href={activeDoc?.file_url || activeJob?.question_pdf_url}
                                     target="_blank"
@@ -3376,13 +3512,32 @@ export default function AdminAIQuestionImport() {
                                 <span>Approve All</span>
                             </button>
 
+                            {allQuestions.filter(q => q.is_approved).length > 0 && allQuestions.filter(q => q.is_approved).length < allQuestions.length && (
+                                <button
+                                    className="ai-btn-secondary"
+                                    onClick={handlePublish}
+                                    disabled={isPublishing}
+                                    style={{ borderColor: '#6366f1', color: '#4f46e5' }}
+                                    title="Publish only questions marked as approved"
+                                >
+                                    <ShieldCheck size={15} />
+                                    <span>Publish Approved ({allQuestions.filter(q => q.is_approved).length})</span>
+                                </button>
+                            )}
+
                             <button
                                 className="ai-btn-publish"
-                                onClick={handlePublish}
+                                onClick={handlePublishAll}
                                 disabled={isPublishing}
+                                style={{
+                                    background: 'linear-gradient(135deg, #15803d 0%, #059669 100%)',
+                                    boxShadow: '0 4px 14px rgba(21, 128, 61, 0.35)',
+                                    fontWeight: 800
+                                }}
+                                title="Approve and publish all questions directly to the live Question Bank in one click"
                             >
                                 <ShieldCheck size={16} />
-                                <span>{isPublishing ? 'Publishing...' : activeBatch ? 'Publish Batch to Question Bank' : 'Publish to Question Bank'}</span>
+                                <span>{isPublishing ? 'Publishing...' : `Approve & Publish All (${allQuestions.length})`}</span>
                             </button>
 
                             <button
@@ -5364,6 +5519,14 @@ export default function AdminAIQuestionImport() {
                             <span>
                                 🎯 Total Marks: <strong>{allQuestions.reduce((acc, q) => acc + (q.marks || 0), 0)}</strong>
                             </span>
+                            {totalTablesCount > 0 && (
+                                <>
+                                    <span>•</span>
+                                    <span>
+                                        📊 Tables: <strong>{totalTablesCount}</strong>
+                                    </span>
+                                </>
+                            )}
                         </div>
 
                         <div className="ai-action-bar-right">
@@ -5371,9 +5534,26 @@ export default function AdminAIQuestionImport() {
                                 <Save size={15} />
                                 <span>Save Draft</span>
                             </button>
-                            <button className="ai-btn-publish" onClick={handlePublish} disabled={isPublishing}>
+                            <button
+                                className="ai-btn-secondary"
+                                onClick={handleApproveAll}
+                                style={{ borderColor: '#10b981', color: '#10b981' }}
+                            >
+                                <Check size={15} />
+                                <span>Approve All</span>
+                            </button>
+                            <button
+                                className="ai-btn-publish"
+                                onClick={handlePublishAll}
+                                disabled={isPublishing}
+                                style={{
+                                    background: 'linear-gradient(135deg, #15803d 0%, #059669 100%)',
+                                    boxShadow: '0 4px 14px rgba(21, 128, 61, 0.35)',
+                                    fontWeight: 800
+                                }}
+                            >
                                 <ShieldCheck size={18} />
-                                <span>Publish Approved to Live Question Bank</span>
+                                <span>{isPublishing ? 'Publishing Questions...' : `Approve & Publish All Questions (${allQuestions.length})`}</span>
                             </button>
                         </div>
                     </div>

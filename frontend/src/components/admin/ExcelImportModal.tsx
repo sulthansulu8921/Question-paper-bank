@@ -116,7 +116,9 @@ export default function ExcelImportModal({ isOpen, onClose, onSuccess }: ExcelIm
         }
     };
 
-    // Mode A: Import to Verification Workspace (Editable Review)
+    const [isNavigating, setIsNavigating] = useState(false);
+
+    // Mode A: Import to Verification Workspace (Editable Review & Immediate Opening)
     const handleImportToVerification = async () => {
         if (!selectedFile) return;
         setImportMode('verify');
@@ -129,10 +131,20 @@ export default function ExcelImportModal({ isOpen, onClose, onSuccess }: ExcelIm
             const resp = await api.post('/materials/questions/import-excel-to-batch/', formData, {
                 headers: { 'Content-Type': 'multipart/form-data' }
             });
+            const resData = resp.data;
             setImportResult({
-                ...resp.data,
+                ...resData,
                 isVerificationBatch: true
             });
+
+            if (resData?.success && resData?.batch_id) {
+                setIsNavigating(true);
+                // Automatically navigate to Approval & Verification Workspace
+                setTimeout(() => {
+                    navigate(`/admin/questions/import?batchId=${resData.batch_id}`);
+                    onClose();
+                }, 400);
+            }
         } catch (err: any) {
             const data = err?.response?.data;
             setImportResult({
@@ -630,36 +642,41 @@ export default function ExcelImportModal({ isOpen, onClose, onSuccess }: ExcelIm
                                 )}
                             </button>
 
-                            {/* Primary: Import to Verification Workspace */}
+                            {/* Primary: Import to Verification Workspace & Immediate Open */}
                             <button
                                 onClick={handleImportToVerification}
-                                disabled={!selectedFile || importMode !== null}
-                                title="Open in editable review workspace to inspect questions, tables, test solutions, and verify before publishing"
+                                disabled={!selectedFile || importMode !== null || isNavigating}
+                                title="Upload and open directly in the Approval & Verification Workspace to inspect questions, tables, and verify before publishing"
                                 style={{
-                                    background: selectedFile && importMode === null ? 'linear-gradient(135deg, #4f46e5 0%, #7c3aed 100%)' : '#e2e8f0',
-                                    color: selectedFile && importMode === null ? '#ffffff' : '#94a3b8',
+                                    background: selectedFile && importMode === null && !isNavigating ? 'linear-gradient(135deg, #4f46e5 0%, #7c3aed 100%)' : '#e2e8f0',
+                                    color: selectedFile && importMode === null && !isNavigating ? '#ffffff' : '#94a3b8',
                                     border: 'none',
                                     borderRadius: '8px',
                                     padding: '0.65rem 1.35rem',
                                     fontSize: '0.875rem',
                                     fontWeight: 700,
-                                    cursor: selectedFile && importMode === null ? 'pointer' : 'not-allowed',
+                                    cursor: selectedFile && importMode === null && !isNavigating ? 'pointer' : 'not-allowed',
                                     display: 'flex',
                                     alignItems: 'center',
                                     gap: '0.5rem',
-                                    boxShadow: selectedFile && importMode === null ? '0 4px 12px rgba(79, 70, 229, 0.35)' : 'none',
+                                    boxShadow: selectedFile && importMode === null && !isNavigating ? '0 4px 12px rgba(79, 70, 229, 0.35)' : 'none',
                                     transition: 'all 0.2s'
                                 }}
                             >
                                 {importMode === 'verify' ? (
                                     <>
                                         <Loader2 size={16} className="spin" />
-                                        <span>Creating Verification Batch...</span>
+                                        <span>Parsing Questions & Creating Batch...</span>
+                                    </>
+                                ) : isNavigating ? (
+                                    <>
+                                        <Loader2 size={16} className="spin" />
+                                        <span>Opening Approval Workspace...</span>
                                     </>
                                 ) : (
                                     <>
                                         <Sparkles size={16} />
-                                        <span>Import to Verification Workspace</span>
+                                        <span>Upload & Open Approval Workspace &rarr;</span>
                                     </>
                                 )}
                             </button>
