@@ -587,11 +587,27 @@ export default function AdminQuestionBank() {
                                     <td>{q.attempt}</td>
                                     <td>{q.year}</td>
                                     <td>
-                                        {q.q_no?.startsWith('CS') ? (
-                                            <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-indigo-150 text-indigo-700 border border-indigo-200">
-                                                CS-{q.q_no.replace('CS', '')}
-                                            </span>
-                                        ) : q.q_no}
+                                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem', flexWrap: 'wrap' }}>
+                                            {q.q_no?.startsWith('CS') ? (
+                                                <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-indigo-150 text-indigo-700 border border-indigo-200">
+                                                    CS-{q.q_no.replace('CS', '')}
+                                                </span>
+                                            ) : (
+                                                <span>{q.q_no}</span>
+                                            )}
+                                            {q.parts && q.parts.length > 0 && (
+                                                <span style={{
+                                                    fontSize: '0.65rem',
+                                                    fontWeight: 800,
+                                                    background: '#e0e7ff',
+                                                    color: '#4338ca',
+                                                    padding: '1px 6px',
+                                                    borderRadius: '8px'
+                                                }}>
+                                                    {q.parts.length} parts
+                                                </span>
+                                            )}
+                                        </div>
                                     </td>
                                     <td>{q.question_type}</td>
                                     <td>{q.marks}M</td>

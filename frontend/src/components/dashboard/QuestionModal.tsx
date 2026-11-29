@@ -609,11 +609,33 @@ export default function QuestionModal({
                                 )}
 
                                 {/* Main Text and Media */}
-                                {question.question_type !== 'CASE_SCENARIO' && (question.question_text || !question.image_url) && (
-                                    <div className="bg-bg border border-border rounded-2xl p-5 text-sm font-semibold text-text-primary leading-relaxed">
-                                        {renderTextWithInlineTables(question.question_text || 'No question text provided.', question.table_data)}
-                                    </div>
-                                )}
+                                {question.question_type !== 'CASE_SCENARIO' && (question.question_text || !question.image_url) && (() => {
+                                    const hasParts = question.parts && question.parts.length > 0;
+                                    const trimmedText = (question.question_text || '').trim();
+                                    const trimmedQNo = (question.q_no || '').trim();
+                                    const isRedundantPlaceholder = hasParts && (
+                                        !trimmedText ||
+                                        trimmedText.toLowerCase() === trimmedQNo.toLowerCase() ||
+                                        trimmedText.toLowerCase() === `question ${trimmedQNo}`.toLowerCase()
+                                    );
+
+                                    if (isRedundantPlaceholder) {
+                                        return (
+                                            <div className="bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-800/40 rounded-2xl p-4 text-xs font-semibold text-indigo-800 dark:text-indigo-200 flex items-center justify-between flex-wrap gap-2">
+                                                <span>This question consists of <strong>{question.parts.length} sub-parts</strong>. Review and solve each part below:</span>
+                                                <span className="font-black px-2.5 py-1 bg-indigo-600 text-white rounded-lg text-[10px] uppercase tracking-wider">
+                                                    {question.marks || 1} Marks Total
+                                                </span>
+                                            </div>
+                                        );
+                                    }
+
+                                    return (
+                                        <div className="bg-bg border border-border rounded-2xl p-5 text-sm font-semibold text-text-primary leading-relaxed">
+                                            {renderTextWithInlineTables(question.question_text || 'No question text provided.', question.table_data)}
+                                        </div>
+                                    );
+                                })()}
                                 
                                 {question.image_url && (
                                     <div className="w-full mt-4 rounded-2xl overflow-hidden border border-border shadow-sm">
@@ -701,24 +723,44 @@ export default function QuestionModal({
                                 )}
 
                                 {/* Sub-Questions (Parts) */}
-                                {(question.question_type === 'MIXED' || question.question_type === 'CASE_SCENARIO') && question.parts && question.parts.length > 0 && (
+                                {question.parts && question.parts.length > 0 && (
                                     <div className="space-y-6 mt-8">
-                                        <h3 className="text-xs font-black text-primary uppercase tracking-wider border-b border-border pb-2">Sub-Questions / Parts:</h3>
+                                        <div className="flex items-center justify-between border-b border-border pb-2">
+                                            <h3 className="text-xs font-black text-primary uppercase tracking-wider flex items-center gap-2">
+                                                <span>Sub-Questions / Parts</span>
+                                                <span className="px-2 py-0.5 bg-primary/10 text-primary text-[10px] font-black rounded-full">
+                                                    {question.parts.length} {question.parts.length === 1 ? 'Part' : 'Parts'}
+                                                </span>
+                                            </h3>
+                                            <span className="text-[10px] font-bold text-text-muted">
+                                                Total Sub-Marks: {question.parts.reduce((acc: number, p: any) => acc + (parseFloat(p.marks) || 0), 0)} Marks
+                                            </span>
+                                        </div>
+
                                         {question.parts.map((part: any, pIdx: number) => {
                                             const keyId = part.id || pIdx;
                                             const isSelected = partSelections[keyId] !== undefined;
                                             const showPartSol = revealedPartSolutions[keyId];
 
                                             return (
-                                                <div key={keyId} className="border border-border rounded-2xl p-5 bg-card space-y-4">
+                                                <div key={keyId} className="border border-border rounded-2xl p-5 bg-card space-y-4 shadow-sm hover:border-primary/40 transition-colors">
                                                     <div className="flex justify-between items-center">
-                                                        <span className="px-2 py-0.5 bg-primary/10 text-primary text-[10px] font-black rounded uppercase tracking-wider">
-                                                            Part {part.identifier || `(${pIdx + 1})`}
+                                                        <div className="flex items-center gap-2">
+                                                            <span className="px-2.5 py-1 bg-primary/10 text-primary text-[11px] font-black rounded-lg uppercase tracking-wider">
+                                                                Part {part.identifier || part.sub_question_number || `(${pIdx + 1})`}
+                                                            </span>
+                                                            {part.question_type && (
+                                                                <span className="px-2 py-0.5 bg-bg text-text-muted border border-border text-[9px] font-bold rounded">
+                                                                    {part.question_type}
+                                                                </span>
+                                                            )}
+                                                        </div>
+                                                        <span className="px-2.5 py-0.5 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20 text-[10px] font-black rounded-md">
+                                                            {part.marks} {part.marks === 1 ? 'Mark' : 'Marks'}
                                                         </span>
-                                                        <span className="text-[10px] font-bold text-text-muted">{part.marks} Marks</span>
                                                     </div>
 
-                                                    <div className="text-xs font-bold text-text-primary">
+                                                    <div className="text-xs font-bold text-text-primary leading-relaxed whitespace-pre-wrap">
                                                         {renderTextWithInlineTables(part.question_text, part.table_data)}
                                                     </div>
 
@@ -760,11 +802,11 @@ export default function QuestionModal({
                                                     {/* Part Solutions Toggles */}
                                                     <div className="border-t border-border pt-3 flex justify-between items-center">
                                                         <span className="text-[10px] font-black text-text-muted uppercase tracking-widest">
-                                                            {isSelected || part.question_type === 'NORMAL' ? 'Answer Key Available' : 'Select Option to Unlock Solution'}
+                                                            {isSelected || part.question_type !== 'MCQ' ? 'Solution Available' : 'Select Option to Unlock Solution'}
                                                         </span>
                                                         <button
                                                             onClick={() => togglePartSolution(keyId)}
-                                                            className="px-3 py-1 bg-primary hover:bg-primary-hover text-white text-[10px] font-black uppercase tracking-wider rounded-lg hover:scale-105 transition-transform"
+                                                            className="px-3 py-1 bg-primary hover:bg-primary-hover text-white text-[10px] font-black uppercase tracking-wider rounded-lg hover:scale-105 transition-transform shadow-sm"
                                                         >
                                                             {showPartSol ? 'Hide Answer' : 'Reveal Answer'}
                                                         </button>
@@ -774,10 +816,17 @@ export default function QuestionModal({
                                                         <motion.div
                                                             initial={{ opacity: 0, height: 0 }}
                                                             animate={{ opacity: 1, height: 'auto' }}
-                                                            className="bg-bg border border-border rounded-xl p-4 text-xs font-bold text-text-secondary italic space-y-2 mt-2"
+                                                            className="bg-emerald-500/10 border border-emerald-500/20 rounded-xl p-4 text-xs font-semibold text-text-primary leading-relaxed space-y-2 mt-2"
                                                         >
-                                                            <div className="text-[10px] font-black uppercase text-teal-600 tracking-wider">Suggested Solution:</div>
-                                                            <div>
+                                                            <div className="flex items-center justify-between">
+                                                                <span className="text-[10px] font-black uppercase text-emerald-600 dark:text-emerald-400 tracking-wider">
+                                                                    Part {part.identifier || part.sub_question_number || `(${pIdx + 1})`} Suggested Solution:
+                                                                </span>
+                                                                <span className="text-[10px] font-bold text-emerald-700 dark:text-emerald-300">
+                                                                    {part.marks} Marks
+                                                                </span>
+                                                            </div>
+                                                            <div className="whitespace-pre-wrap">
                                                                 {renderTextWithInlineTables(part.correct_answer || 'No solution text provided.', part.answer_table_data)}
                                                             </div>
                                                             <RenderNormalTables tableJson={part.answer_table_data} text={part.correct_answer || ''} />
@@ -832,7 +881,42 @@ export default function QuestionModal({
                                 </div>
 
                                 {/* Answer Text */}
-                                {question.question_type !== 'MIXED' && question.question_type !== 'CASE_SCENARIO' ? (
+                                {question.parts && question.parts.length > 0 ? (
+                                    <div className="space-y-6">
+                                        {question.correct_answer && (
+                                            <div className="bg-emerald-500/10 border border-emerald-500/20 rounded-[24px] p-6 text-sm font-semibold text-text-primary leading-relaxed">
+                                                <div className="text-[10px] font-black uppercase text-emerald-600 tracking-wider mb-2">Main Solution / Context:</div>
+                                                {renderTextWithInlineTables(question.correct_answer, question.answer_table_data)}
+                                            </div>
+                                        )}
+                                        <div className="space-y-4">
+                                            <div className="flex items-center justify-between pb-1">
+                                                <h3 className="text-xs font-black text-emerald-700 dark:text-emerald-400 uppercase tracking-widest">
+                                                    Sub-Part Solutions ({question.parts.length} Parts):
+                                                </h3>
+                                                <span className="text-[10px] font-bold text-text-muted">
+                                                    All {question.parts.length} parts listed below
+                                                </span>
+                                            </div>
+                                            {question.parts.map((p: any, idx: number) => (
+                                                <div key={p.id || idx} className="bg-emerald-500/10 border border-emerald-500/20 rounded-[20px] p-5 space-y-3">
+                                                    <div className="flex justify-between items-center border-b border-emerald-500/20 pb-2">
+                                                        <span className="px-2.5 py-1 bg-emerald-600 text-white text-[10px] font-black rounded-lg uppercase tracking-wider">
+                                                            Part {p.identifier || p.sub_question_number || `(${idx + 1})`} Solution
+                                                        </span>
+                                                        <span className="text-xs font-black text-emerald-700 dark:text-emerald-300">
+                                                            {p.marks} Marks
+                                                        </span>
+                                                    </div>
+                                                    <div className="text-xs font-semibold text-text-primary leading-relaxed whitespace-pre-wrap">
+                                                        {renderTextWithInlineTables(p.correct_answer || 'No solution text provided.', p.answer_table_data)}
+                                                    </div>
+                                                    <RenderNormalTables tableJson={p.answer_table_data} text={p.correct_answer || ''} />
+                                                </div>
+                                            ))}
+                                        </div>
+                                    </div>
+                                ) : (
                                     <div className="space-y-6">
                                         <div className="bg-emerald-500/10 border border-emerald-500/20 rounded-[24px] p-6 text-sm font-semibold text-text-primary italic leading-relaxed">
                                             {question.question_type === 'MCQ' && question.options && question.options.some((o: any) => o.is_correct) && (
@@ -849,10 +933,6 @@ export default function QuestionModal({
                                             )}
                                         </div>
                                         <RenderNormalTables tableJson={question.answer_table_data} text={question.correct_answer || ''} />
-                                    </div>
-                                ) : (
-                                    <div className="p-6 border-2 border-dashed border-border rounded-3xl text-center text-xs font-bold text-text-muted italic">
-                                        This question has multi-part sub-questions. Please use the individual 'Reveal Answer' toggles next to each part on the left to see part-by-part detailed solutions.
                                     </div>
                                 )}
                             </motion.div>

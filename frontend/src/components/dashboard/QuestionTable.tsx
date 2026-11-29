@@ -559,7 +559,16 @@ export default function QuestionTable({
                                     <td className={`px-6 py-5 text-[11px] font-bold border-r border-border ${isActive ? 'border-white/10' : ''}`}>{q.source}</td>
                                     <td className={`px-6 py-5 text-[11px] font-bold border-r border-border ${isActive ? 'border-white/10' : ''}`}>{q.year}</td>
                                     <td className={`px-6 py-5 text-[11px] font-bold border-r border-border ${isActive ? 'border-white/10' : ''}`}>{(q as any).attempt || (q as any).month || '-'}</td>
-                                    <td className={`px-6 py-5 text-[11px] font-black border-r border-border ${isActive ? 'border-white/10' : ''}`}>{q.q_no}</td>
+                                    <td className={`px-6 py-5 text-[11px] font-black border-r border-border ${isActive ? 'border-white/10' : ''}`}>
+                                        <div className="flex items-center gap-1.5 flex-wrap">
+                                            <span>{q.q_no}</span>
+                                            {(q as any).parts && (q as any).parts.length > 0 && (
+                                                <span className="px-1.5 py-0.5 bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 text-[9px] font-black rounded">
+                                                    {(q as any).parts.length} parts
+                                                </span>
+                                            )}
+                                        </div>
+                                    </td>
                                     <td className={`px-8 py-5 text-xs font-black border-r border-border ${isActive ? 'border-white/10' : ''}`}>{q.marks}</td>
                                     <td className="px-8 py-5 text-center flex items-center justify-center gap-3">
                                         {isSavedOrImportant && (
