@@ -1147,6 +1147,7 @@ export default function AdminAIQuestionImport() {
         topicId: '',
     });
     const [targetQuestionType, setTargetQuestionType] = useState<'ALL' | 'MCQ' | 'DESCRIPTIVE' | 'CASE_SCENARIO'>('ALL');
+    const [overrideExcelClassification, setOverrideExcelClassification] = useState(false);
 
     const queryClient = useQueryClient();
 
@@ -1290,21 +1291,6 @@ export default function AdminAIQuestionImport() {
         return '';
     }, [icaiFilter.levelId, activeBatch, activeJob]);
 
-    // Fetch master chapters for workspace dropdowns
-    const { data: workspaceChapters = [] } = useQuery({
-        queryKey: ['workspace-chapters', effectivePaperId, effectiveLevelId],
-        queryFn: async () => {
-            let url = '/master/chapters/?page_size=300';
-            if (effectivePaperId) {
-                url = `/master/chapters/?paper_id=${effectivePaperId}&page_size=300`;
-            } else if (effectiveLevelId) {
-                url = `/master/chapters/?level_id=${effectiveLevelId}&page_size=300`;
-            }
-            const res = await api.get(url);
-            return Array.isArray(res.data) ? res.data : (res.data.results || []);
-        },
-    });
-
     // Workspace state
     const [selectedQuestionId, setSelectedQuestionId] = useState<string>('');
     const stripRef = useRef<HTMLDivElement>(null);
@@ -1317,6 +1303,53 @@ export default function AdminAIQuestionImport() {
     const [activeSubQuestionIdx, setActiveSubQuestionIdx] = useState<number>(0);
     const [subQuestionViewMode, setSubQuestionViewMode] = useState<'SINGLE' | 'COMBINED'>('SINGLE');
     const [isParentStemCollapsed, setIsParentStemCollapsed] = useState<boolean>(false);
+
+    const activeQuestionObj = useMemo(() => {
+        const payload = activeJob?.extracted_payload || activeBatch?.extracted_payload || activeBatch?.batch_payload;
+        if (!payload?.sections) return null;
+        for (const sec of payload.sections) {
+            const match = (sec.questions || []).find((q: any) => q.question_id === selectedQuestionId);
+            if (match) return match;
+        }
+        return payload.sections?.[0]?.questions?.[0] || null;
+    }, [activeJob?.extracted_payload, activeBatch?.extracted_payload, activeBatch?.batch_payload, selectedQuestionId]);
+
+    const activeQuestionLevelId = useMemo(() => {
+        if (activeQuestionObj?.suggested_level_id) return String(activeQuestionObj.suggested_level_id);
+        return effectiveLevelId;
+    }, [activeQuestionObj?.suggested_level_id, effectiveLevelId]);
+
+    const activeQuestionPaperId = useMemo(() => {
+        if (activeQuestionObj?.suggested_paper_id) return String(activeQuestionObj.suggested_paper_id);
+        return effectivePaperId;
+    }, [activeQuestionObj?.suggested_paper_id, effectivePaperId]);
+
+    // Fetch master papers for workspace Level -> Paper dropdowns
+    const { data: workspacePapers = [] } = useQuery({
+        queryKey: ['workspace-papers', activeQuestionLevelId],
+        queryFn: async () => {
+            const url = activeQuestionLevelId
+                ? `/master/papers/?level_id=${activeQuestionLevelId}&page_size=100`
+                : '/master/papers/?page_size=200';
+            const res = await api.get(url);
+            return Array.isArray(res.data) ? res.data : (res.data.results || []);
+        },
+    });
+
+    // Fetch master chapters for workspace dropdowns (scoped to active question's paper)
+    const { data: workspaceChapters = [] } = useQuery({
+        queryKey: ['workspace-chapters', activeQuestionPaperId, activeQuestionLevelId],
+        queryFn: async () => {
+            let url = '/master/chapters/?page_size=300';
+            if (activeQuestionPaperId) {
+                url = `/master/chapters/?paper_id=${activeQuestionPaperId}&page_size=300`;
+            } else if (activeQuestionLevelId) {
+                url = `/master/chapters/?level_id=${activeQuestionLevelId}&page_size=300`;
+            }
+            const res = await api.get(url);
+            return Array.isArray(res.data) ? res.data : (res.data.results || []);
+        },
+    });
 
     const handleJumpToSubQuestion = (sIdx: number) => {
         setActiveSubQuestionIdx(sIdx);
@@ -1769,13 +1802,17 @@ export default function AdminAIQuestionImport() {
             const formData = new FormData();
             formData.append('file', excelFile);
             formData.append('batch_name', `Excel Import: ${excelFile.name.replace(/\.[^/.]+$/, '')}`);
+            if (icaiFilter.levelId) formData.append('level_id', icaiFilter.levelId);
             if (icaiFilter.paperId) formData.append('paper_id', icaiFilter.paperId);
             if (icaiFilter.chapterId) formData.append('chapter_id', icaiFilter.chapterId);
             if (icaiFilter.topicId) formData.append('topic_id', icaiFilter.topicId);
+            if (selectedQualification) formData.append('qualification', selectedQualification);
             if (caLevel) formData.append('ca_level', caLevel);
             if (examSession) formData.append('exam_session', examSession);
             if (examYear) formData.append('exam_year', examYear);
             if (source) formData.append('source', source);
+            formData.append('target_question_type', targetQuestionType);
+            if (overrideExcelClassification) formData.append('override_classification', 'true');
 
             const resp = await api.post('/materials/questions/import-excel-to-batch/', formData, {
                 headers: { 'Content-Type': 'multipart/form-data' }
@@ -2275,33 +2312,48 @@ export default function AdminAIQuestionImport() {
         }
     };
 
+    const isEditingSubTaxonomy = subQuestionViewMode === 'SINGLE' && !!currentSubQuestion;
+    const activeTaxonomyChapterId = isEditingSubTaxonomy
+        ? (currentSubQuestion?.suggested_chapter_id || currentQuestion?.suggested_chapter_id || null)
+        : (currentQuestion?.suggested_chapter_id || null);
+    const activeTaxonomyChapterName = isEditingSubTaxonomy
+        ? (currentSubQuestion?.suggested_chapter_name || currentQuestion?.suggested_chapter_name || '')
+        : (currentQuestion?.suggested_chapter_name || '');
+    const activeTaxonomyTopicId = isEditingSubTaxonomy
+        ? (currentSubQuestion?.suggested_topic_id || currentQuestion?.suggested_topic_id || null)
+        : (currentQuestion?.suggested_topic_id || null);
+    const activeTaxonomyTopicName = isEditingSubTaxonomy
+        ? (currentSubQuestion?.suggested_topic_name || currentQuestion?.suggested_topic_name || '')
+        : (currentQuestion?.suggested_topic_name || '');
+
     // Available chapters for the active question / paper
     const availableChapters = useMemo(() => {
         const pool = (workspaceChapters && workspaceChapters.length > 0) ? workspaceChapters : chapters;
         if (pool.length === 0) return [];
-        if (effectivePaperId) {
-            const matching = pool.filter((c: any) => String(c.paper) === String(effectivePaperId) || String(c.paper_id) === String(effectivePaperId));
+        const targetPaperId = activeQuestionPaperId || effectivePaperId;
+        if (targetPaperId) {
+            const matching = pool.filter((c: any) => String(c.paper) === String(targetPaperId) || String(c.paper_id) === String(targetPaperId));
             if (matching.length > 0) return matching;
         }
-        if (currentQuestion?.suggested_chapter_id) {
-            const found = pool.find((c: any) => String(c.id) === String(currentQuestion.suggested_chapter_id));
+        if (activeTaxonomyChapterId) {
+            const found = pool.find((c: any) => String(c.id) === String(activeTaxonomyChapterId));
             if (found && found.paper) {
                 const samePaper = pool.filter((c: any) => String(c.paper) === String(found.paper));
                 if (samePaper.length > 0) return samePaper;
             }
         }
         return pool;
-    }, [workspaceChapters, chapters, effectivePaperId, currentQuestion?.suggested_chapter_id]);
+    }, [workspaceChapters, chapters, activeQuestionPaperId, effectivePaperId, activeTaxonomyChapterId]);
 
     // Currently selected chapter object in master data
     const selectedChapterObj = useMemo(() => {
         if (!currentQuestion) return null;
         const pool = (workspaceChapters && workspaceChapters.length > 0) ? workspaceChapters : availableChapters;
         return pool.find((c: any) =>
-            String(c.id) === String(currentQuestion.suggested_chapter_id) ||
-            (currentQuestion.suggested_chapter_name && c.name?.toLowerCase() === currentQuestion.suggested_chapter_name?.toLowerCase())
+            String(c.id) === String(activeTaxonomyChapterId) ||
+            (activeTaxonomyChapterName && c.name?.toLowerCase() === activeTaxonomyChapterName?.toLowerCase())
         );
-    }, [currentQuestion?.suggested_chapter_id, currentQuestion?.suggested_chapter_name, workspaceChapters, availableChapters]);
+    }, [currentQuestion, activeTaxonomyChapterId, activeTaxonomyChapterName, workspaceChapters, availableChapters]);
 
     // Fetch topics specifically for this selected chapter if not preloaded
     const { data: directTopics = [] } = useQuery({
@@ -3792,6 +3844,31 @@ export default function AdminAIQuestionImport() {
                             </div>
                         </div>
 
+                        {uploadMode === 'excel' && (
+                            <label style={{
+                                display: 'flex',
+                                alignItems: 'flex-start',
+                                gap: '0.45rem',
+                                fontSize: '0.76rem',
+                                color: '#475569',
+                                fontWeight: 600,
+                                marginBottom: '0.85rem',
+                                padding: '0.55rem 0.65rem',
+                                background: '#f8fafc',
+                                border: '1px solid #e2e8f0',
+                                borderRadius: '8px',
+                                cursor: 'pointer'
+                            }}>
+                                <input
+                                    type="checkbox"
+                                    checked={overrideExcelClassification}
+                                    onChange={(e) => setOverrideExcelClassification(e.target.checked)}
+                                    style={{ marginTop: '2px' }}
+                                />
+                                <span>Override Excel classification/source columns with above selection (unchecked = fills blank Excel cells only)</span>
+                            </label>
+                        )}
+
                         {uploadMode === 'excel' ? (
                             <button
                                 className="ai-process-btn"
@@ -4553,14 +4630,18 @@ export default function AdminAIQuestionImport() {
                                                                 type="button"
                                                                 className={`ai-format-switch-btn ${isCurMcq ? 'active' : ''}`}
                                                                 onClick={() => {
-                                                                    updateQuestionField('question_type', 'MCQ');
                                                                     if (!currentQuestion.options || currentQuestion.options.length === 0) {
-                                                                        updateQuestionField('options', [
-                                                                            { label: 'A', option_key: 'A', text: '', option_text: '', is_correct: true, order: 0 },
-                                                                            { label: 'B', option_key: 'B', text: '', option_text: '', is_correct: false, order: 1 },
-                                                                            { label: 'C', option_key: 'C', text: '', option_text: '', is_correct: false, order: 2 },
-                                                                            { label: 'D', option_key: 'D', text: '', option_text: '', is_correct: false, order: 3 }
-                                                                        ]);
+                                                                        updateQuestionMultipleFields({
+                                                                            question_type: 'MCQ',
+                                                                            options: [
+                                                                                { label: 'A', option_key: 'A', text: '', option_text: '', is_correct: true, order: 0 },
+                                                                                { label: 'B', option_key: 'B', text: '', option_text: '', is_correct: false, order: 1 },
+                                                                                { label: 'C', option_key: 'C', text: '', option_text: '', is_correct: false, order: 2 },
+                                                                                { label: 'D', option_key: 'D', text: '', option_text: '', is_correct: false, order: 3 }
+                                                                            ]
+                                                                        });
+                                                                    } else {
+                                                                        updateQuestionField('question_type', 'MCQ');
                                                                     }
                                                                 }}
                                                             >
@@ -4570,9 +4651,13 @@ export default function AdminAIQuestionImport() {
                                                                 type="button"
                                                                 className={`ai-format-switch-btn ${isCurScenario ? 'active' : ''}`}
                                                                 onClick={() => {
-                                                                    updateQuestionField('question_type', 'CASE_SCENARIO');
                                                                     if (!currentQuestion.case_scenario_passage) {
-                                                                        updateQuestionField('case_scenario_passage', 'Case Scenario Background:\n');
+                                                                        updateQuestionMultipleFields({
+                                                                            question_type: 'CASE_SCENARIO',
+                                                                            case_scenario_passage: 'Case Scenario Background:\n'
+                                                                        });
+                                                                    } else {
+                                                                        updateQuestionField('question_type', 'CASE_SCENARIO');
                                                                     }
                                                                 }}
                                                             >
@@ -4582,7 +4667,7 @@ export default function AdminAIQuestionImport() {
                                                                 type="button"
                                                                 className={`ai-format-switch-btn ${!isCurMcq && !isCurScenario ? 'active' : ''}`}
                                                                 onClick={() => {
-                                                                    updateQuestionField('question_type', currentQuestion.structured_table || currentQuestion.table_data ? 'ACCOUNTING_PROBLEM' : 'NORMAL');
+                                                                    updateQuestionField('question_type', hasValidTables(currentQuestion.structured_table || currentQuestion.table_data) ? 'ACCOUNTING_PROBLEM' : 'NORMAL');
                                                                 }}
                                                             >
                                                                 📝 Normal / Problem
@@ -4593,29 +4678,27 @@ export default function AdminAIQuestionImport() {
                                             );
                                         })()}
 
-                                        {/* AI Auto-Classification & Taxonomy Selectors Card */}
+                                        {/* Auto-Classification & Interactive Taxonomy Selectors Card (Works for AI PDF & Excel Import) */}
                                         <div className="ai-taxonomy-card">
                                             <div className="ai-taxonomy-row">
-                                                <div className="ai-taxonomy-badges" style={{ flex: 1 }}>
+                                                <div className="ai-taxonomy-badges" style={{ flex: 1, flexWrap: 'wrap', gap: '0.5rem' }}>
                                                     <span style={{ fontSize: '0.75rem', fontWeight: 800, color: '#475569' }}>ICAI Classification:</span>
-                                                    <span className="ai-taxonomy-badge">
-                                                        <Layers size={13} />
-                                                        <span>{currentQuestion.suggested_paper_name || caLevel}</span>
-                                                    </span>
 
-                                                    {/* Chapter Select Option */}
+                                                    {/* Course Level Select */}
                                                     <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.3rem' }}>
-                                                        <label style={{ fontSize: '0.75rem', fontWeight: 700, color: '#3730a3', display: 'inline-flex', alignItems: 'center', gap: '0.2rem' }}>
-                                                            <BookOpen size={13} />
-                                                            <span>Chapter:</span>
-                                                        </label>
+                                                        <Layers size={13} color="#4f46e5" />
                                                         <select
-                                                            className="ai-taxonomy-select chapter"
-                                                            value={currentQuestion.suggested_chapter_id || ''}
+                                                            className="ai-taxonomy-select"
+                                                            value={activeQuestionLevelId || ''}
                                                             onChange={(e) => {
                                                                 const val = e.target.value;
-                                                                if (!val) {
+                                                                const lvlObj = (levels || []).find((l: any) => String(l.id) === String(val));
+                                                                if (lvlObj) {
                                                                     updateQuestionMultipleFields({
+                                                                        suggested_level_id: lvlObj.id,
+                                                                        suggested_level_name: lvlObj.name,
+                                                                        suggested_paper_id: null,
+                                                                        suggested_paper_name: '',
                                                                         suggested_chapter_id: null,
                                                                         suggested_chapter_name: '',
                                                                         chapter_id: null,
@@ -4625,30 +4708,101 @@ export default function AdminAIQuestionImport() {
                                                                         topic_id: null,
                                                                         topic_name: ''
                                                                     });
-                                                                    return;
                                                                 }
-                                                                const ch = availableChapters.find((c: any) => String(c.id) === String(val));
-                                                                if (ch) {
-                                                                    const firstTopic = (ch.topics && ch.topics.length > 0) ? ch.topics[0] : null;
+                                                            }}
+                                                            style={{ maxWidth: '175px', background: '#eef2ff', color: '#3730a3', borderColor: '#c7d2fe' }}
+                                                            title="Select Course Level"
+                                                        >
+                                                            <option value="">{caLevel || '-- Select Level --'}</option>
+                                                            {(levels || []).map((l: any) => (
+                                                                <option key={l.id} value={String(l.id)}>
+                                                                    {l.name}
+                                                                </option>
+                                                            ))}
+                                                        </select>
+                                                    </div>
+
+                                                    {/* Paper Select */}
+                                                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.3rem' }}>
+                                                        <label style={{ fontSize: '0.75rem', fontWeight: 700, color: '#4338ca' }}>Paper:</label>
+                                                        <select
+                                                            className="ai-taxonomy-select"
+                                                            value={activeQuestionPaperId || ''}
+                                                            onChange={(e) => {
+                                                                const val = e.target.value;
+                                                                const pObj = (workspacePapers || []).find((p: any) => String(p.id) === String(val));
+                                                                if (pObj) {
                                                                     updateQuestionMultipleFields({
-                                                                        suggested_chapter_id: ch.id,
-                                                                        suggested_chapter_name: ch.name,
-                                                                        chapter_id: ch.id,
-                                                                        chapter_name: ch.name,
-                                                                        suggested_topic_id: firstTopic ? firstTopic.id : null,
-                                                                        suggested_topic_name: firstTopic ? firstTopic.name : '',
-                                                                        topic_id: firstTopic ? firstTopic.id : null,
-                                                                        topic_name: firstTopic ? firstTopic.name : '',
-                                                                        is_new_proposed_chapter: false
+                                                                        suggested_paper_id: pObj.id,
+                                                                        suggested_paper_name: pObj.name,
+                                                                        suggested_chapter_id: null,
+                                                                        suggested_chapter_name: '',
+                                                                        chapter_id: null,
+                                                                        chapter_name: '',
+                                                                        suggested_topic_id: null,
+                                                                        suggested_topic_name: '',
+                                                                        topic_id: null,
+                                                                        topic_name: ''
                                                                     });
                                                                 }
                                                             }}
-                                                            style={{ maxWidth: '260px' }}
+                                                            style={{ maxWidth: '215px' }}
+                                                            title="Select Paper / Subject"
+                                                        >
+                                                            <option value="">{currentQuestion.suggested_paper_name || '-- Select Paper --'}</option>
+                                                            {(workspacePapers || []).map((p: any) => (
+                                                                <option key={p.id} value={String(p.id)}>
+                                                                    {p.code ? `${p.code} - ${p.name}` : p.name}
+                                                                </option>
+                                                            ))}
+                                                        </select>
+                                                    </div>
+
+                                                    {/* Chapter Select Option */}
+                                                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.3rem' }}>
+                                                        <label style={{ fontSize: '0.75rem', fontWeight: 700, color: '#3730a3', display: 'inline-flex', alignItems: 'center', gap: '0.2rem' }}>
+                                                            <BookOpen size={13} />
+                                                            <span>Chapter{isEditingSubTaxonomy ? ` (${currentSubIdentifier})` : ''}:</span>
+                                                        </label>
+                                                        <select
+                                                            className="ai-taxonomy-select chapter"
+                                                            value={activeTaxonomyChapterId || ''}
+                                                            onChange={(e) => {
+                                                                const val = e.target.value;
+                                                                const ch = availableChapters.find((c: any) => String(c.id) === String(val));
+                                                                const firstTopic = (ch?.topics && ch.topics.length > 0) ? ch.topics[0] : null;
+                                                                const chPatch = ch ? {
+                                                                    suggested_chapter_id: ch.id,
+                                                                    suggested_chapter_name: ch.name,
+                                                                    chapter_id: ch.id,
+                                                                    chapter_name: ch.name,
+                                                                    suggested_topic_id: firstTopic ? firstTopic.id : null,
+                                                                    suggested_topic_name: firstTopic ? firstTopic.name : '',
+                                                                    topic_id: firstTopic ? firstTopic.id : null,
+                                                                    topic_name: firstTopic ? firstTopic.name : '',
+                                                                    is_new_proposed_chapter: false
+                                                                } : {
+                                                                    suggested_chapter_id: null,
+                                                                    suggested_chapter_name: '',
+                                                                    chapter_id: null,
+                                                                    chapter_name: '',
+                                                                    suggested_topic_id: null,
+                                                                    suggested_topic_name: '',
+                                                                    topic_id: null,
+                                                                    topic_name: ''
+                                                                };
+                                                                if (isEditingSubTaxonomy) {
+                                                                    updateSubQuestionMultipleFields(activeSubQuestionIdx, chPatch);
+                                                                } else {
+                                                                    updateQuestionMultipleFields(chPatch);
+                                                                }
+                                                            }}
+                                                            style={{ maxWidth: '240px' }}
                                                         >
                                                             <option value="">-- Select Chapter --</option>
-                                                            {currentQuestion.suggested_chapter_name && !availableChapters.some((c: any) => String(c.id) === String(currentQuestion.suggested_chapter_id) || c.name?.toLowerCase() === currentQuestion.suggested_chapter_name?.toLowerCase()) && (
-                                                                <option value={currentQuestion.suggested_chapter_id || 'custom'}>
-                                                                    {currentQuestion.suggested_chapter_name} (AI Proposed)
+                                                            {activeTaxonomyChapterName && !availableChapters.some((c: any) => String(c.id) === String(activeTaxonomyChapterId) || c.name?.toLowerCase() === activeTaxonomyChapterName?.toLowerCase()) && (
+                                                                <option value={activeTaxonomyChapterId || 'custom'}>
+                                                                    {activeTaxonomyChapterName}
                                                                 </option>
                                                             )}
                                                             {availableChapters.map((ch: any) => (
@@ -4667,34 +4821,33 @@ export default function AdminAIQuestionImport() {
                                                         </label>
                                                         <select
                                                             className="ai-taxonomy-select topic"
-                                                            value={currentQuestion.suggested_topic_id || ''}
+                                                            value={activeTaxonomyTopicId || ''}
                                                             onChange={(e) => {
                                                                 const val = e.target.value;
-                                                                if (!val) {
-                                                                    updateQuestionMultipleFields({
-                                                                        suggested_topic_id: null,
-                                                                        suggested_topic_name: '',
-                                                                        topic_id: null,
-                                                                        topic_name: ''
-                                                                    });
-                                                                    return;
-                                                                }
                                                                 const top = currentChapterTopics.find((t: any) => String(t.id) === String(val));
-                                                                if (top) {
-                                                                    updateQuestionMultipleFields({
-                                                                        suggested_topic_id: top.id,
-                                                                        suggested_topic_name: top.name,
-                                                                        topic_id: top.id,
-                                                                        topic_name: top.name
-                                                                    });
+                                                                const topPatch = top ? {
+                                                                    suggested_topic_id: top.id,
+                                                                    suggested_topic_name: top.name,
+                                                                    topic_id: top.id,
+                                                                    topic_name: top.name
+                                                                } : {
+                                                                    suggested_topic_id: null,
+                                                                    suggested_topic_name: '',
+                                                                    topic_id: null,
+                                                                    topic_name: ''
+                                                                };
+                                                                if (isEditingSubTaxonomy) {
+                                                                    updateSubQuestionMultipleFields(activeSubQuestionIdx, topPatch);
+                                                                } else {
+                                                                    updateQuestionMultipleFields(topPatch);
                                                                 }
                                                             }}
-                                                            style={{ maxWidth: '220px' }}
+                                                            style={{ maxWidth: '210px' }}
                                                         >
                                                             <option value="">-- Select Topic --</option>
-                                                            {currentQuestion.suggested_topic_name && !currentChapterTopics.some((t: any) => String(t.id) === String(currentQuestion.suggested_topic_id) || t.name?.toLowerCase() === currentQuestion.suggested_topic_name?.toLowerCase()) && (
-                                                                <option value={currentQuestion.suggested_topic_id || 'custom'}>
-                                                                    {currentQuestion.suggested_topic_name} (AI Proposed)
+                                                            {activeTaxonomyTopicName && !currentChapterTopics.some((t: any) => String(t.id) === String(activeTaxonomyTopicId) || t.name?.toLowerCase() === activeTaxonomyTopicName?.toLowerCase()) && (
+                                                                <option value={activeTaxonomyTopicId || 'custom'}>
+                                                                    {activeTaxonomyTopicName}
                                                                 </option>
                                                             )}
                                                             {currentChapterTopics.map((top: any) => (
@@ -4727,19 +4880,19 @@ export default function AdminAIQuestionImport() {
                                             </div>
                                         </div>
 
-                                        {/* 1. Meta row: Number, Type fine-selector, Marks */}
-                                        <div className="ai-card-meta-row" style={{ marginTop: '0.75rem' }}>
-                                            <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
+                                        {/* 1. Meta row: Number, Type fine-selector, Marks, Source, Attempt, Year, Difficulty */}
+                                        <div className="ai-card-meta-row" style={{ marginTop: '0.75rem', flexWrap: 'wrap', gap: '0.75rem' }}>
+                                            <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
                                                 <label style={{ fontSize: '0.8rem', fontWeight: 600 }}>Q No:</label>
                                                 <input
                                                     type="text"
                                                     value={currentQuestion.question_number || ''}
                                                     onChange={(e) => updateQuestionField('question_number', e.target.value)}
-                                                    style={{ width: '60px', padding: '0.25rem 0.5rem', borderRadius: '6px', border: '1px solid #cbd5e1', fontWeight: 700 }}
+                                                    style={{ minWidth: '125px', width: '145px', padding: '0.25rem 0.5rem', borderRadius: '6px', border: '1px solid #cbd5e1', fontWeight: 700 }}
                                                 />
                                             </div>
 
-                                            <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
+                                            <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
                                                 <label style={{ fontSize: '0.8rem', fontWeight: 600 }}>Category:</label>
                                                 <select
                                                     value={currentQuestion.question_type || 'NORMAL'}
@@ -4754,15 +4907,70 @@ export default function AdminAIQuestionImport() {
                                                 </select>
                                             </div>
 
-                                            <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
+                                            <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
                                                 <label style={{ fontSize: '0.8rem', fontWeight: 600 }}>Marks:</label>
                                                 <input
                                                     type="number"
                                                     value={currentQuestion.marks || 0}
                                                     onChange={(e) => updateQuestionField('marks', parseFloat(e.target.value) || 0)}
-                                                    style={{ width: '60px', padding: '0.25rem 0.5rem', borderRadius: '6px', border: '1px solid #cbd5e1', fontWeight: 700 }}
+                                                    style={{ width: '64px', padding: '0.25rem 0.5rem', borderRadius: '6px', border: '1px solid #cbd5e1', fontWeight: 700 }}
                                                 />
                                             </div>
+
+                                            <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+                                                <label style={{ fontSize: '0.78rem', fontWeight: 600, color: '#475569' }}>Difficulty:</label>
+                                                <select
+                                                    value={(currentQuestion.difficulty || 'MEDIUM').toUpperCase()}
+                                                    onChange={(e) => updateQuestionField('difficulty', e.target.value)}
+                                                    style={{ padding: '0.22rem 0.45rem', borderRadius: '6px', border: '1px solid #cbd5e1', fontSize: '0.78rem', fontWeight: 600 }}
+                                                >
+                                                    <option value="EASY">Easy</option>
+                                                    <option value="MEDIUM">Medium</option>
+                                                    <option value="HARD">Hard</option>
+                                                </select>
+                                            </div>
+
+                                            <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+                                                <label style={{ fontSize: '0.78rem', fontWeight: 600, color: '#475569' }}>Source:</label>
+                                                <input
+                                                    type="text"
+                                                    value={currentQuestion.source || activeBatch?.source || ''}
+                                                    onChange={(e) => updateQuestionField('source', e.target.value)}
+                                                    placeholder="PYQ"
+                                                    style={{ width: '115px', padding: '0.22rem 0.45rem', borderRadius: '6px', border: '1px solid #cbd5e1', fontSize: '0.78rem', fontWeight: 600 }}
+                                                />
+                                            </div>
+
+                                            <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+                                                <label style={{ fontSize: '0.78rem', fontWeight: 600, color: '#475569' }}>Attempt:</label>
+                                                <input
+                                                    type="text"
+                                                    value={currentQuestion.attempt || activeBatch?.exam_session || ''}
+                                                    onChange={(e) => updateQuestionField('attempt', e.target.value.toUpperCase())}
+                                                    placeholder="JAN"
+                                                    style={{ width: '62px', padding: '0.22rem 0.45rem', borderRadius: '6px', border: '1px solid #cbd5e1', fontSize: '0.78rem', fontWeight: 600 }}
+                                                />
+                                            </div>
+
+                                            <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+                                                <label style={{ fontSize: '0.78rem', fontWeight: 600, color: '#475569' }}>Year:</label>
+                                                <input
+                                                    type="text"
+                                                    value={currentQuestion.year || activeBatch?.exam_year || ''}
+                                                    onChange={(e) => updateQuestionField('year', e.target.value)}
+                                                    placeholder="2025"
+                                                    style={{ width: '64px', padding: '0.22rem 0.45rem', borderRadius: '6px', border: '1px solid #cbd5e1', fontSize: '0.78rem', fontWeight: 600 }}
+                                                />
+                                            </div>
+
+                                            <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.3rem', fontSize: '0.78rem', fontWeight: 700, color: currentQuestion.is_important ? '#b45309' : '#64748b', cursor: 'pointer' }}>
+                                                <input
+                                                    type="checkbox"
+                                                    checked={!!currentQuestion.is_important}
+                                                    onChange={(e) => updateQuestionField('is_important', e.target.checked)}
+                                                />
+                                                <span>★ Important</span>
+                                            </label>
                                         </div>
 
                                         {/* 2. Three Distinct Question Types Switcher */}

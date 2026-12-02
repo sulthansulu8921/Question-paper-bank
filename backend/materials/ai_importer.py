@@ -2888,7 +2888,7 @@ def publish_approved_questions_to_database(job, approved_only=True):
                 defaults = {
                     "subject": target_subject,
                     "icai_topic": target_icai_topic,
-                    "chapter": job.chapter if job.chapter else (target_icai_topic.chapter if (target_icai_topic and hasattr(target_icai_topic, 'chapter')) else None),
+                    "chapter": (target_icai_topic.chapter if (target_icai_topic and hasattr(target_icai_topic, 'chapter')) else job.chapter),
                     "question_type": q_type,
                     "marks": marks,
                     "difficulty": q.get("difficulty") or "MEDIUM",

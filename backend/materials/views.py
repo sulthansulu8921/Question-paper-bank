@@ -735,7 +735,20 @@ class ImportQuestionsExcelToBatchView(APIView):
             return Response({'error': 'No file uploaded. Send the Excel file as form-data field "file".'}, status=400)
 
         batch_name = request.data.get('name') or request.data.get('batch_name')
-        result = import_excel_to_verification_batch(file_obj, request.user, batch_name=batch_name)
+        defaults = {
+            'level_id': request.data.get('level_id'),
+            'paper_id': request.data.get('paper_id'),
+            'chapter_id': request.data.get('chapter_id'),
+            'topic_id': request.data.get('topic_id'),
+            'ca_level': request.data.get('ca_level'),
+            'qualification': request.data.get('qualification'),
+            'exam_session': request.data.get('exam_session'),
+            'exam_year': request.data.get('exam_year'),
+            'source': request.data.get('source'),
+            'target_question_type': request.data.get('target_question_type'),
+            'override_classification': request.data.get('override_classification'),
+        }
+        result = import_excel_to_verification_batch(file_obj, request.user, batch_name=batch_name, defaults=defaults)
         status_code = 201 if result.get('success') else 400
         return Response(result, status=status_code)
 

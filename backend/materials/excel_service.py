@@ -641,12 +641,18 @@ def generate_qbank_template(template_type: str = 'all') -> Tuple[io.BytesIO, str
 # 5. ROBUST BULK EXCEL IMPORTER (DJANGO / DRF)
 # ─────────────────────────────────────────────────────────────────────────────
 
-def parse_excel_file_to_rows(file_obj: Any) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Optional[str]]:
+def parse_excel_file_to_rows(
+    file_obj: Any,
+    defaults: Optional[Dict[str, Any]] = None
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Optional[str]]:
     """
     Parses any uploaded Excel workbook (.xlsx, .xls) or CSV (.csv) into structured, validated data rows.
     Handles multi-sheet workbooks, alias matching, table shape validation, and attempt normalization.
+    Optional `defaults` supplies fallback or override classification/source metadata from the Admin UI.
     Returns: (data_rows, error_rows, fatal_error_string)
     """
+    defaults = defaults or {}
+    override_cls = str(defaults.get('override_classification') or '').strip().lower() in ('true', '1', 'yes')
     file_name = (getattr(file_obj, 'name', '') or '').lower()
     raw_sheets: List[Tuple[str, List[Tuple[Any, ...]]]] = []
 
@@ -817,21 +823,37 @@ def parse_excel_file_to_rows(file_obj: Any) -> Tuple[List[Dict[str, Any]], List[
                 else:
                     q_type_raw = 'NORMAL'
 
-            # Smart defaults for missing hierarchy so import NEVER crashes
-            qual = get_val(r_vals, 'qualification') or 'CA'
-            level = get_val(r_vals, 'level') or 'CA Intermediate'
-            paper = get_val(r_vals, 'paper') or 'Advanced Accounting'
-            chapter = get_val(r_vals, 'chapter') or 'General / Comprehensive'
-            topic = get_val(r_vals, 'topic') or 'General Practice'
-            source = get_val(r_vals, 'source') or 'PYQ'
-            year = get_val(r_vals, 'year') or '2025'
+            def _pick_meta(excel_val: str, default_key: str, hard_fallback: str) -> str:
+                ui_val = str(defaults.get(default_key) or '').strip()
+                if override_cls and ui_val:
+                    return ui_val
+                if excel_val:
+                    return excel_val
+                return ui_val or hard_fallback
+
+            # Smart defaults for missing hierarchy (prefers Admin UI Classification when selected)
+            qual = _pick_meta(get_val(r_vals, 'qualification'), 'qualification', 'CA')
+            level = _pick_meta(get_val(r_vals, 'level'), 'level', 'CA Intermediate')
+            paper = _pick_meta(get_val(r_vals, 'paper'), 'paper', 'Advanced Accounting')
+            chapter = _pick_meta(get_val(r_vals, 'chapter'), 'chapter', 'General / Comprehensive')
+            topic = _pick_meta(get_val(r_vals, 'topic'), 'topic', 'General Practice')
+            source = _pick_meta(get_val(r_vals, 'source'), 'source', 'PYQ')
+            year = _pick_meta(get_val(r_vals, 'year'), 'year', '2025')
 
             # Question Type normalization: MCQ or DESCRIPTIVE (or CASE_SCENARIO header)
             q_type = 'MCQ' if 'MCQ' in q_type_raw else ('CASE_SCENARIO' if 'SCENARIO' in q_type_raw else 'DESCRIPTIVE')
 
             # Attempt normalization
             raw_att = get_val(r_vals, 'attempt')
-            attempt = normalize_attempt(raw_att) if raw_att else 'JAN'
+            ui_att = str(defaults.get('attempt') or '').strip()
+            if override_cls and ui_att:
+                attempt = normalize_attempt(ui_att)
+            elif raw_att:
+                attempt = normalize_attempt(raw_att)
+            elif ui_att:
+                attempt = normalize_attempt(ui_att)
+            else:
+                attempt = 'JAN'
 
             # Correct Option
             correct_opt = get_val(r_vals, 'correct_option').upper()
@@ -1318,7 +1340,12 @@ def import_questions_from_excel(file_obj: Any, user: Any) -> Dict[str, Any]:
     }
 
 
-def import_excel_to_verification_batch(file_obj: Any, user: Any, batch_name: Optional[str] = None) -> Dict[str, Any]:
+def import_excel_to_verification_batch(
+    file_obj: Any,
+    user: Any,
+    batch_name: Optional[str] = None,
+    defaults: Optional[Dict[str, Any]] = None
+) -> Dict[str, Any]:
     """
     Editable Verification Importer:
     Parses questions, options, and tables from an uploaded Excel workbook,
@@ -1326,8 +1353,52 @@ def import_excel_to_verification_batch(file_obj: Any, user: Any, batch_name: Opt
     and returns batch details so the admin can review, edit, test solutions,
     and click 'Verify & Publish All Questions'.
     """
+    raw_defaults = dict(defaults or {})
+    resolved_defaults: Dict[str, Any] = {
+        'qualification': raw_defaults.get('qualification') or '',
+        'level': raw_defaults.get('level') or raw_defaults.get('ca_level') or '',
+        'paper': raw_defaults.get('paper') or '',
+        'chapter': raw_defaults.get('chapter') or '',
+        'topic': raw_defaults.get('topic') or '',
+        'source': raw_defaults.get('source') or '',
+        'year': raw_defaults.get('year') or raw_defaults.get('exam_year') or '',
+        'attempt': raw_defaults.get('attempt') or raw_defaults.get('exam_session') or '',
+        'override_classification': raw_defaults.get('override_classification') or False,
+    }
+    target_model_type = str(raw_defaults.get('target_question_type') or 'ALL').strip().upper()
+
+    try:
+        if raw_defaults.get('topic_id'):
+            t_obj = ICAITopic.objects.select_related('chapter__paper__level').filter(id=raw_defaults['topic_id']).first()
+            if t_obj:
+                resolved_defaults['topic'] = resolved_defaults['topic'] or t_obj.name
+                resolved_defaults['chapter'] = resolved_defaults['chapter'] or t_obj.chapter.name
+                resolved_defaults['paper'] = resolved_defaults['paper'] or t_obj.chapter.paper.name
+                resolved_defaults['level'] = resolved_defaults['level'] or t_obj.chapter.paper.level.name
+                resolved_defaults['qualification'] = resolved_defaults['qualification'] or t_obj.chapter.paper.level.qualification
+        if raw_defaults.get('chapter_id'):
+            c_obj = ICAIChapter.objects.select_related('paper__level').filter(id=raw_defaults['chapter_id']).first()
+            if c_obj:
+                resolved_defaults['chapter'] = resolved_defaults['chapter'] or c_obj.name
+                resolved_defaults['paper'] = resolved_defaults['paper'] or c_obj.paper.name
+                resolved_defaults['level'] = resolved_defaults['level'] or c_obj.paper.level.name
+                resolved_defaults['qualification'] = resolved_defaults['qualification'] or c_obj.paper.level.qualification
+        if raw_defaults.get('paper_id'):
+            p_obj = ICAIPaper.objects.select_related('level').filter(id=raw_defaults['paper_id']).first()
+            if p_obj:
+                resolved_defaults['paper'] = resolved_defaults['paper'] or p_obj.name
+                resolved_defaults['level'] = resolved_defaults['level'] or p_obj.level.name
+                resolved_defaults['qualification'] = resolved_defaults['qualification'] or p_obj.level.qualification
+        if raw_defaults.get('level_id'):
+            l_obj = CALevel.objects.filter(id=raw_defaults['level_id']).first()
+            if l_obj:
+                resolved_defaults['level'] = resolved_defaults['level'] or l_obj.name
+                resolved_defaults['qualification'] = resolved_defaults['qualification'] or l_obj.qualification
+    except Exception:
+        pass
+
     file_filename = getattr(file_obj, 'name', 'Uploaded_Questions.xlsx')
-    data_rows, error_rows, fatal_error = parse_excel_file_to_rows(file_obj)
+    data_rows, error_rows, fatal_error = parse_excel_file_to_rows(file_obj, defaults=resolved_defaults)
     if fatal_error:
         return {'success': False, 'error': fatal_error}
 
@@ -1359,6 +1430,27 @@ def import_excel_to_verification_batch(file_obj: Any, user: Any, batch_name: Opt
                 current_named_groups[gid] = []
                 grouped_units.append(current_named_groups[gid])
             current_named_groups[gid].append(row)
+
+    # Filter grouped units if user selected a specific Target Model Type in UI
+    if target_model_type in ('MCQ', 'CASE_SCENARIO', 'DESCRIPTIVE'):
+        filtered_units = []
+        for g in grouped_units:
+            has_ctx = any(bool(r['context']) for r in g)
+            is_sc = bool(g[0]['group_id']) and has_ctx
+            if target_model_type == 'CASE_SCENARIO' and is_sc:
+                filtered_units.append(g)
+            elif target_model_type == 'MCQ' and not is_sc and len(g) == 1 and g[0]['question_type'] == 'MCQ':
+                filtered_units.append(g)
+            elif target_model_type == 'DESCRIPTIVE' and not is_sc and (len(g) > 1 or g[0]['question_type'] != 'MCQ'):
+                filtered_units.append(g)
+        grouped_units = filtered_units
+        if not grouped_units:
+            return {
+                'success': False,
+                'error_count': 0,
+                'error_rows': [],
+                'message': f"No questions matched the selected Model Type ({target_model_type}) in '{file_filename}'."
+            }
 
     part1_questions = [] # Objective & Case Scenarios
     part2_questions = [] # Descriptive Problems
@@ -1513,6 +1605,14 @@ def import_excel_to_verification_batch(file_obj: Any, user: Any, batch_name: Opt
                 if r['question_tables']: total_tables_count += len(r['question_tables'])
                 if r['answer_tables']: total_tables_count += len(r['answer_tables'])
 
+                sub_lvl, sub_ppr, sub_ch, sub_top = resolve_or_create_hierarchy(
+                    qualification=r['qualification'],
+                    level_name=r['level'],
+                    paper_name=r['paper'],
+                    chapter_name=r['chapter'],
+                    topic_name=r['topic']
+                )
+
                 subqs.append({
                     'identifier': r['q_no'] or f"({chr(96 + s_idx)})",
                     'sub_question_number': r['q_no'] or f"({chr(96 + s_idx)})",
@@ -1522,6 +1622,14 @@ def import_excel_to_verification_batch(file_obj: Any, user: Any, batch_name: Opt
                     'marks': r['marks'],
                     'is_approved': False,
                     'matching_status': 'matched',
+                    'suggested_level_id': sub_lvl.id,
+                    'suggested_level_name': sub_lvl.name,
+                    'suggested_paper_id': sub_ppr.id,
+                    'suggested_paper_name': sub_ppr.name,
+                    'suggested_chapter_id': sub_ch.id,
+                    'suggested_chapter_name': sub_ch.name,
+                    'suggested_topic_id': sub_top.id,
+                    'suggested_topic_name': sub_top.name,
                     'table_data': s_tbl,
                     'structured_table': s_tbl,
                     'options': [],
@@ -1697,7 +1805,7 @@ def import_excel_to_verification_batch(file_obj: Any, user: Any, batch_name: Opt
         matched_answers_count=total_detected,
         tables_count=total_tables_count,
         mcqs_count=total_mcqs,
-        batch_payload={'sections': sections, 'target_question_type': 'ALL', 'source_format': 'EXCEL'}
+        batch_payload={'sections': sections, 'target_question_type': target_model_type or 'ALL', 'source_format': 'EXCEL'}
     )
 
     job = QuestionImportJob.objects.create(
@@ -1717,7 +1825,7 @@ def import_excel_to_verification_batch(file_obj: Any, user: Any, batch_name: Opt
         exam_year=int(first_r['year']) if str(first_r['year']).isdigit() else 2026,
         source=first_r['source'],
         question_pdf_filename=file_filename,
-        extracted_payload={'sections': sections, 'target_question_type': 'ALL', 'source_format': 'EXCEL'}
+        extracted_payload={'sections': sections, 'target_question_type': target_model_type or 'ALL', 'source_format': 'EXCEL'}
     )
 
     try:

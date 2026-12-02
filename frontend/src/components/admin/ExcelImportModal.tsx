@@ -11,9 +11,13 @@ import {
     Loader2,
     ArrowRight,
     Eye,
-    Sparkles
+    Sparkles,
+    Layers,
+    ChevronDown,
+    ChevronUp
 } from 'lucide-react';
 import api from '@/api/axios';
+import ICAICascadeSelector, { type ICAISelection } from '@/components/admin/ICAICascadeSelector';
 
 interface ExcelImportModalProps {
     isOpen: boolean;
@@ -61,6 +65,13 @@ export default function ExcelImportModal({ isOpen, onClose, onSuccess: _onSucces
     const [isUploading, setIsUploading] = useState(false);
     const [isNavigating, setIsNavigating] = useState(false);
     const [importResult, setImportResult] = useState<ImportSummary | null>(null);
+    const [showClassification, setShowClassification] = useState(true);
+    const [icai, setIcai] = useState<ICAISelection>({ levelId: '', paperId: '', chapterId: '', topicId: '' });
+    const [modelType, setModelType] = useState<'ALL' | 'MCQ' | 'CASE_SCENARIO' | 'DESCRIPTIVE'>('ALL');
+    const [source, setSource] = useState('');
+    const [attempt, setAttempt] = useState('');
+    const [year, setYear] = useState('');
+    const [overrideExcelCols, setOverrideExcelCols] = useState(false);
 
     const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -126,6 +137,15 @@ export default function ExcelImportModal({ isOpen, onClose, onSuccess: _onSucces
 
         const formData = new FormData();
         formData.append('file', selectedFile);
+        if (icai.levelId) formData.append('level_id', icai.levelId);
+        if (icai.paperId) formData.append('paper_id', icai.paperId);
+        if (icai.chapterId) formData.append('chapter_id', icai.chapterId);
+        if (icai.topicId) formData.append('topic_id', icai.topicId);
+        if (source.trim()) formData.append('source', source.trim());
+        if (attempt) formData.append('exam_session', attempt);
+        if (year.trim()) formData.append('exam_year', year.trim());
+        formData.append('target_question_type', modelType);
+        if (overrideExcelCols) formData.append('override_classification', 'true');
 
         try {
             const resp = await api.post('/materials/questions/import-excel-to-batch/', formData, {
@@ -461,7 +481,139 @@ export default function ExcelImportModal({ isOpen, onClose, onSuccess: _onSucces
                         </div>
                     </div>
 
-                    {/* Step 2: Upload Excel File */}
+                    {/* Step 2: ICAI Classification & Model Type Selection */}
+                    <div style={{
+                        background: '#ffffff',
+                        border: '1px solid #e2e8f0',
+                        borderRadius: '1rem',
+                        overflow: 'hidden'
+                    }}>
+                        <div
+                            onClick={() => setShowClassification(!showClassification)}
+                            style={{
+                                padding: '0.9rem 1.25rem',
+                                background: '#f8fafc',
+                                borderBottom: showClassification ? '1px solid #e2e8f0' : 'none',
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'space-between',
+                                cursor: 'pointer',
+                                userSelect: 'none'
+                            }}
+                        >
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+                                <span style={{
+                                    background: '#7c3aed',
+                                    color: '#ffffff',
+                                    fontSize: '0.75rem',
+                                    fontWeight: 800,
+                                    padding: '2px 8px',
+                                    borderRadius: '6px'
+                                }}>STEP 2</span>
+                                <Layers size={16} color="#4f46e5" />
+                                <h3 style={{ margin: 0, fontSize: '0.95rem', fontWeight: 700, color: '#1e293b' }}>
+                                    ICAI Classification &amp; Model Type (Optional Defaults / Override)
+                                </h3>
+                            </div>
+                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem', fontSize: '0.75rem', fontWeight: 700, color: '#4f46e5' }}>
+                                {showClassification ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
+                            </span>
+                        </div>
+
+                        {showClassification && (
+                            <div style={{ padding: '1rem 1.25rem', display: 'flex', flexDirection: 'column', gap: '0.9rem' }}>
+                                {/* Model Type Selector Pills */}
+                                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.5rem' }}>
+                                    <span style={{ fontSize: '0.74rem', fontWeight: 800, color: '#64748b', letterSpacing: '0.04em' }}>
+                                        MODEL TYPE:
+                                    </span>
+                                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', flexWrap: 'wrap', flex: 1 }}>
+                                        {([
+                                            { id: 'ALL', label: 'All Types', bg: '#eef2ff', border: '#4f46e5', color: '#3730a3' },
+                                            { id: 'MCQ', label: '🎯 MCQ Model', bg: '#ecfdf5', border: '#059669', color: '#065f46' },
+                                            { id: 'CASE_SCENARIO', label: '📖 Case Scenario', bg: '#f5f3ff', border: '#7c3aed', color: '#5b21b6' },
+                                            { id: 'DESCRIPTIVE', label: '📝 Normal / Problem', bg: '#eff6ff', border: '#2563eb', color: '#1e40af' },
+                                        ] as const).map(opt => {
+                                            const active = modelType === opt.id;
+                                            return (
+                                                <button
+                                                    key={opt.id}
+                                                    type="button"
+                                                    onClick={() => setModelType(opt.id)}
+                                                    style={{
+                                                        padding: '0.38rem 0.75rem',
+                                                        borderRadius: '8px',
+                                                        border: active ? `1.5px solid ${opt.border}` : '1px solid #cbd5e1',
+                                                        background: active ? opt.bg : '#ffffff',
+                                                        color: active ? opt.color : '#475569',
+                                                        fontSize: '0.78rem',
+                                                        fontWeight: 700,
+                                                        cursor: 'pointer'
+                                                    }}
+                                                >
+                                                    {opt.label}
+                                                </button>
+                                            );
+                                        })}
+                                    </div>
+                                </div>
+
+                                {/* ICAI Cascade (Level -> Paper -> Chapter -> Topic) */}
+                                <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '0.75rem', padding: '0.75rem' }}>
+                                    <ICAICascadeSelector value={icai} onChange={setIcai} required={false} compact={true} />
+                                </div>
+
+                                {/* Source, Attempt, Year & Override Toggle */}
+                                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', gap: '0.65rem' }}>
+                                    <div>
+                                        <label style={{ display: 'block', fontSize: '0.7rem', fontWeight: 700, color: '#64748b', marginBottom: '0.25rem' }}>SOURCE (OPTIONAL)</label>
+                                        <input
+                                            type="text"
+                                            value={source}
+                                            onChange={e => setSource(e.target.value)}
+                                            placeholder="e.g. PYQ / MTP-01"
+                                            style={{ width: '100%', padding: '0.45rem 0.6rem', borderRadius: '6px', border: '1px solid #cbd5e1', fontSize: '0.8rem' }}
+                                        />
+                                    </div>
+                                    <div>
+                                        <label style={{ display: 'block', fontSize: '0.7rem', fontWeight: 700, color: '#64748b', marginBottom: '0.25rem' }}>ATTEMPT (OPTIONAL)</label>
+                                        <select
+                                            value={attempt}
+                                            onChange={e => setAttempt(e.target.value)}
+                                            style={{ width: '100%', padding: '0.45rem 0.6rem', borderRadius: '6px', border: '1px solid #cbd5e1', fontSize: '0.8rem', background: '#ffffff' }}
+                                        >
+                                            <option value="">(From Excel / Auto)</option>
+                                            <option value="JAN">JAN</option>
+                                            <option value="MAY">MAY</option>
+                                            <option value="SEP">SEP</option>
+                                            <option value="NOV">NOV</option>
+                                        </select>
+                                    </div>
+                                    <div>
+                                        <label style={{ display: 'block', fontSize: '0.7rem', fontWeight: 700, color: '#64748b', marginBottom: '0.25rem' }}>YEAR (OPTIONAL)</label>
+                                        <input
+                                            type="text"
+                                            value={year}
+                                            onChange={e => setYear(e.target.value)}
+                                            placeholder="e.g. 2025"
+                                            style={{ width: '100%', padding: '0.45rem 0.6rem', borderRadius: '6px', border: '1px solid #cbd5e1', fontSize: '0.8rem' }}
+                                        />
+                                    </div>
+                                </div>
+
+                                <label style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', fontSize: '0.78rem', color: '#475569', fontWeight: 600, cursor: 'pointer' }}>
+                                    <input
+                                        type="checkbox"
+                                        checked={overrideExcelCols}
+                                        onChange={e => setOverrideExcelCols(e.target.checked)}
+                                    />
+                                    <span>Override Excel sheet classification/source columns with the selections above (unchecked = only fills blank Excel cells)</span>
+                                </label>
+                            </div>
+                        )}
+                    </div>
+
+                    {/* Step 3: Upload Excel File */}
                     <div style={{
                         background: '#ffffff',
                         border: '1px solid #e2e8f0',
@@ -476,7 +628,7 @@ export default function ExcelImportModal({ isOpen, onClose, onSuccess: _onSucces
                                 fontWeight: 800,
                                 padding: '2px 8px',
                                 borderRadius: '6px'
-                            }}>STEP 2</span>
+                            }}>STEP 3</span>
                             <h3 style={{ margin: 0, fontSize: '1rem', fontWeight: 700, color: '#1e293b' }}>
                                 Upload Your Excel (.xlsx) or CSV (.csv) File
                             </h3>
