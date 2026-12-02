@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import api from '@/api/axios';
 import ICAICascadeSelector, { type ICAISelection } from '@/components/admin/ICAICascadeSelector';
+import { hydrateBatchPayloadFromExcelFile } from '@/utils/excelTableParser';
 
 interface ExcelImportModalProps {
     isOpen: boolean;
@@ -152,8 +153,20 @@ export default function ExcelImportModal({ isOpen, onClose, onSuccess: _onSucces
                 headers: { 'Content-Type': 'multipart/form-data' }
             });
             const resData = resp.data;
+            let hydratedTables = resData?.tables_count ?? resData?.table_count;
+            if (resData?.success && resData?.batch_id) {
+                try {
+                    const hydration = await hydrateBatchPayloadFromExcelFile(String(resData.batch_id), selectedFile);
+                    if (hydration.totalTables > (hydratedTables || 0)) {
+                        hydratedTables = hydration.totalTables;
+                    }
+                } catch (hydrateErr) {
+                    console.warn('Client-side multi-table hydration skipped:', hydrateErr);
+                }
+            }
             setImportResult({
                 ...resData,
+                ...(hydratedTables !== undefined ? { tables_count: hydratedTables } : {}),
                 isVerificationBatch: true
             });
 

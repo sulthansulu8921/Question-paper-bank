@@ -12,6 +12,11 @@ import { useNavigate, useLocation, useSearchParams } from 'react-router-dom';
 import api from '@/api/axios';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { type ICAISelection } from '@/components/admin/ICAICascadeSelector';
+import {
+    hydrateBatchPayloadFromExcelFile,
+    parseExcelOrCsvRowsClient,
+    applyParsedExcelTablesToPayload
+} from '@/utils/excelTableParser';
 import '@/styles/admin/AIQuestionImport.css';
 
 interface QuestionImportJob {
@@ -1294,6 +1299,8 @@ export default function AdminAIQuestionImport() {
     // Workspace state
     const [selectedQuestionId, setSelectedQuestionId] = useState<string>('');
     const stripRef = useRef<HTMLDivElement>(null);
+    const repairTablesInputRef = useRef<HTMLInputElement>(null);
+    const [isRepairingTables, setIsRepairingTables] = useState(false);
     const [qTypeFilter, setQTypeFilter] = useState<'ALL' | 'MCQ' | 'SCENARIO' | 'DESCRIPTIVE'>('ALL');
     const [rightMinimized, setRightMinimized] = useState(false);
     const [solutionTab, setSolutionTab] = useState<'OFFICIAL' | 'WORKING_NOTES' | 'AI_EXPLANATION'>('OFFICIAL');
@@ -1820,8 +1827,17 @@ export default function AdminAIQuestionImport() {
 
             const resData = resp.data;
             const batchId = resData.batch_id;
-            const tblCount = resData.tables_count ?? resData.table_count ?? 0;
-            showToast(`✓ File imported! ${resData.total_questions || 0} questions (${tblCount} financial tables) loaded into verification workspace.`);
+            let tblCount = resData.tables_count ?? resData.table_count ?? 0;
+            if (batchId && excelFile) {
+                try {
+                    const hydration = await hydrateBatchPayloadFromExcelFile(String(batchId), excelFile);
+                    if (hydration.totalTables > tblCount) {
+                        tblCount = hydration.totalTables;
+                    }
+                } catch (hydrateErr) {
+                    console.warn('Client-side multi-table hydration skipped:', hydrateErr);
+                }
+            }
 
             if (batchId) {
                 // Fetch full batch details & payload
@@ -1839,6 +1855,22 @@ export default function AdminAIQuestionImport() {
                         }
                     } catch {}
                 }
+                if (excelFile && payload?.sections) {
+                    try {
+                        const parsedRows = await parseExcelOrCsvRowsClient(excelFile);
+                        if (parsedRows.length > 0) {
+                            const applied = applyParsedExcelTablesToPayload(payload, parsedRows);
+                            payload = applied.updatedPayload;
+                            if (applied.totalTables > tblCount) {
+                                tblCount = applied.totalTables;
+                            }
+                        }
+                    } catch {
+                        // Ignore client safeguard failure
+                    }
+                }
+                showToast(`✓ File imported! ${resData.total_questions || 0} questions (${tblCount} financial tables) loaded into verification workspace.`);
+                fullBatch.batch_payload = payload;
                 fullBatch.extracted_payload = payload;
                 setActiveBatch(fullBatch);
                 setActiveJob({
@@ -2235,6 +2267,41 @@ export default function AdminAIQuestionImport() {
         }
         return false;
     }, [activeBatch, activeJob]);
+
+    const missingTablesTotal = useMemo(() => {
+        const countMissing = (text: any, rawTables: any): number => {
+            const str = String(text || '');
+            if (!str) return 0;
+            const matches = [...str.matchAll(/\[TABLE(?:[_-](\d+))?\]/gi)];
+            if (matches.length === 0) return 0;
+            const tbls = normalizeTablesList(rawTables);
+            let missing = 0;
+            let seqIdx = 0;
+            for (const m of matches) {
+                const idx = m[1] ? parseInt(m[1], 10) - 1 : seqIdx++;
+                if (!tbls[idx]) missing += 1;
+            }
+            return missing;
+        };
+
+        let missing = 0;
+        for (const q of allQuestions) {
+            missing += countMissing(q.case_scenario_passage, q.scenario_table_data || q.structured_table || q.table_data);
+            const subqs = q.subquestions || q.sub_questions || [];
+            if (subqs.length > 0) {
+                for (const sq of subqs) {
+                    missing += countMissing(sq.question_text || sq.sub_text, sq.structured_table || sq.table_data);
+                    const sqAns = sq.matched_answer || sq.official_answer || {};
+                    missing += countMissing(sqAns.solution_text || sqAns.answer_text, sqAns.structured_table || sqAns.answer_table_data);
+                }
+            } else {
+                missing += countMissing(q.question_text, q.structured_table || q.table_data);
+                const qAns = q.matched_answer || q.official_answer || {};
+                missing += countMissing(qAns.solution_text || qAns.answer_text, qAns.structured_table || qAns.answer_table_data);
+            }
+        }
+        return missing;
+    }, [allQuestions]);
 
     const totalTablesCount = useMemo(() => {
         let count = 0;
@@ -2952,6 +3019,62 @@ export default function AdminAIQuestionImport() {
             showToast('✓ All questions approved for publishing!');
         } catch (err: any) {
             showToast(err.response?.data?.error || 'Failed to approve questions.');
+        }
+    };
+
+    const handleRepairMissingTablesFromFile = async (file?: File | null) => {
+        if (!activeBatch && !activeJob) return;
+        setIsRepairingTables(true);
+        try {
+            let targetFile = file || null;
+            if (!targetFile && activeBatch?.documents?.[0]?.file_url) {
+                try {
+                    const docUrl = activeBatch.documents[0].file_url;
+                    const docName = activeBatch.documents[0].filename || activeBatch.name || 'import.xlsx';
+                    if (/\.(xlsx|xls|csv)$/i.test(docName)) {
+                        const dlResp = await fetch(docUrl);
+                        if (dlResp.ok) {
+                            const blob = await dlResp.blob();
+                            targetFile = new File([blob], docName);
+                        }
+                    }
+                } catch {
+                    // Fall back to user file picker
+                }
+            }
+
+            if (!targetFile) {
+                repairTablesInputRef.current?.click();
+                return;
+            }
+
+            const currentPayload = getWorkingPayload();
+            if (!currentPayload) {
+                showToast('No workspace payload loaded to restore.');
+                return;
+            }
+
+            const rows = await parseExcelOrCsvRowsClient(targetFile);
+            if (!rows || rows.length === 0) {
+                showToast('Could not read any question rows from the selected Excel/CSV file.');
+                return;
+            }
+
+            const { updatedPayload, hydratedCount, totalTables } = applyParsedExcelTablesToPayload(currentPayload, rows);
+            commitWorkingPayload(updatedPayload);
+
+            if (activeBatch) {
+                await api.put(`/materials/import-batches/${activeBatch.id}/payload/`, { payload: updatedPayload });
+            } else if (activeJob) {
+                await api.put(`/materials/import-jobs/${activeJob.id}/payload/`, { payload: updatedPayload });
+            }
+
+            showToast(`✓ Restored ${totalTables} tables across ${hydratedCount} item(s) and saved!`);
+        } catch (err: any) {
+            console.error('Table restore failed:', err);
+            showToast(err?.message || 'Failed to restore missing tables from Excel file.');
+        } finally {
+            setIsRepairingTables(false);
         }
     };
 
@@ -4045,6 +4168,45 @@ export default function AdminAIQuestionImport() {
                                     <span>Tables: <strong>{totalTablesCount}</strong></span>
                                 </div>
                             )}
+                            {missingTablesTotal > 0 && (
+                                <button
+                                    type="button"
+                                    onClick={() => handleRepairMissingTablesFromFile(null)}
+                                    disabled={isRepairingTables}
+                                    title="Restore missing [TABLE-N] data directly from your Excel or CSV file"
+                                    style={{
+                                        display: 'inline-flex',
+                                        alignItems: 'center',
+                                        gap: '0.35rem',
+                                        padding: '0.32rem 0.65rem',
+                                        borderRadius: '8px',
+                                        border: '1px solid #f59e0b',
+                                        background: '#fffbeb',
+                                        color: '#b45309',
+                                        fontSize: '0.78rem',
+                                        fontWeight: 700,
+                                        cursor: isRepairingTables ? 'wait' : 'pointer'
+                                    }}
+                                >
+                                    <AlertCircle size={14} color="#d97706" />
+                                    <span>
+                                        {isRepairingTables
+                                            ? 'Restoring Tables...'
+                                            : `Restore ${missingTablesTotal} Missing Table${missingTablesTotal > 1 ? 's' : ''} (.xlsx/.csv)`}
+                                    </span>
+                                </button>
+                            )}
+                            <input
+                                ref={repairTablesInputRef}
+                                type="file"
+                                accept=".xlsx,.xls,.csv"
+                                style={{ display: 'none' }}
+                                onChange={(e) => {
+                                    const picked = e.target.files?.[0];
+                                    e.target.value = '';
+                                    if (picked) handleRepairMissingTablesFromFile(picked);
+                                }}
+                            />
                             <div className="ai-metric-item" style={{ cursor: 'pointer' }} onClick={() => handleSetQTypeFilter('MCQ')}>
                                 <span style={{ fontSize: '0.85rem' }}>🎯</span>
                                 <span>MCQs: <strong>{mcqCount}</strong></span>
@@ -6505,6 +6667,36 @@ export default function AdminAIQuestionImport() {
                                     <span>
                                         📊 Tables: <strong>{totalTablesCount}</strong>
                                     </span>
+                                </>
+                            )}
+                            {missingTablesTotal > 0 && (
+                                <>
+                                    <span>•</span>
+                                    <button
+                                        type="button"
+                                        onClick={() => handleRepairMissingTablesFromFile(null)}
+                                        disabled={isRepairingTables}
+                                        style={{
+                                            display: 'inline-flex',
+                                            alignItems: 'center',
+                                            gap: '0.3rem',
+                                            padding: '0.2rem 0.55rem',
+                                            borderRadius: '6px',
+                                            border: '1px solid #f59e0b',
+                                            background: '#fef3c7',
+                                            color: '#92400e',
+                                            fontSize: '0.75rem',
+                                            fontWeight: 700,
+                                            cursor: isRepairingTables ? 'wait' : 'pointer'
+                                        }}
+                                    >
+                                        <AlertCircle size={13} color="#b45309" />
+                                        <span>
+                                            {isRepairingTables
+                                                ? 'Restoring...'
+                                                : `Restore ${missingTablesTotal} Missing Table${missingTablesTotal > 1 ? 's' : ''}`}
+                                        </span>
+                                    </button>
                                 </>
                             )}
                         </div>
