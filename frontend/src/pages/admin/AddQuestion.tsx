@@ -189,11 +189,77 @@ const parseTablesHelper = (val: string): any[] => {
     try {
         const parsed = JSON.parse(val);
         if (Array.isArray(parsed)) return parsed;
-        if (parsed.headers && parsed.rows) {
+        if (parsed && parsed.headers && parsed.rows) {
             return [{ ...parsed, type: parsed.type || 'normal' }];
         }
     } catch (e) { }
     return [];
+};
+
+const hasBracketTableBlock = (text: string): boolean =>
+    Boolean(text && /\[TABLE\][\s\S]*?\[\/TABLE\]/i.test(text));
+
+const parseInlineTableBlocks = (
+    text: string,
+    existingJson?: string
+): { cleanText: string; tablesJson: string; tables: any[]; addedCount: number } => {
+    const existing = parseTablesHelper(existingJson || '');
+    if (!hasBracketTableBlock(text)) {
+        return {
+            cleanText: text || '',
+            tablesJson: existing.length > 0 ? JSON.stringify(existing) : (existingJson || ''),
+            tables: existing,
+            addedCount: 0,
+        };
+    }
+    const newTables: any[] = [];
+    let nextIdx = existing.length;
+    const cleanText = text.replace(/\[TABLE\]([\s\S]*?)\[\/TABLE\]/gi, (_m, inner) => {
+        const lines = String(inner || '')
+            .split(/\r?\n/)
+            .map(l => l.trim())
+            .filter(Boolean);
+        if (lines.length === 0) return '';
+        const grid = lines.map(l => l.split('|').map(c => c.trim()));
+        const headers = grid[0];
+        if (!headers || headers.length === 0) return '';
+        const rows = grid.slice(1).map(r => {
+            if (r.length === headers.length) return r;
+            if (r.length < headers.length) {
+                return [...r, ...Array(headers.length - r.length).fill('')];
+            }
+            return [...r.slice(0, headers.length - 1), r.slice(headers.length - 1).join(' | ')];
+        });
+        nextIdx += 1;
+        newTables.push({ type: 'cursor', headers, rows });
+        return `[TABLE_${nextIdx}]`;
+    });
+    const merged = [...existing, ...newTables];
+    return {
+        cleanText: cleanText.trim(),
+        tablesJson: merged.length > 0 ? JSON.stringify(merged) : '',
+        tables: merged,
+        addedCount: newTables.length,
+    };
+};
+
+const BracketTableBanner = ({ text, onConvert }: { text: string; onConvert: () => void }) => {
+    if (!hasBracketTableBlock(text)) return null;
+    const count = (text.match(/\[TABLE\][\s\S]*?\[\/TABLE\]/gi) || []).length;
+    return (
+        <div className="mt-2 px-3 py-2 bg-indigo-50 border border-indigo-200 rounded-lg flex items-center justify-between gap-2 flex-wrap">
+            <span className="text-xs font-bold text-indigo-800">
+                ✨ Detected {count} inline <code>[TABLE]...[/TABLE]</code> block{count > 1 ? 's' : ''}
+            </span>
+            <button
+                type="button"
+                onClick={onConvert}
+                className="px-3 py-1 bg-indigo-600 hover:bg-indigo-700 text-white rounded-md text-xs font-bold transition-all shadow-xs"
+            >
+                Convert to Editable Table{count > 1 ? 's' : ''} →
+            </button>
+        </div>
+    );
 };
 
 // ─── Case Scenario Passage Live Renderer with In-Position Tables ──
@@ -205,14 +271,16 @@ const RenderPassageWithInlineTables = ({ text, tableJson }: { text: string; tabl
             </div>
         );
     }
-    const tables = parseTablesHelper(tableJson);
+    const previewParsed = parseInlineTableBlocks(text || '', tableJson || '');
+    const resolvedText = previewParsed.cleanText;
+    const tables = previewParsed.tables;
     const cursorTables = tables.filter(t => t.type === 'cursor');
     const activeTables = cursorTables.length > 0 ? cursorTables : tables;
 
-    if (!text.includes('[TABLE')) {
+    if (!/\[TABLE/i.test(resolvedText)) {
         return (
             <div className="space-y-3 text-slate-800 text-xs font-medium leading-relaxed bg-white p-3.5 rounded-lg border border-amber-200 max-h-[320px] overflow-y-auto">
-                <div className="whitespace-pre-wrap">{text}</div>
+                <div className="whitespace-pre-wrap">{resolvedText}</div>
                 {activeTables.map((t, idx) => (
                     <div key={idx} className="my-2.5 overflow-x-auto rounded-lg border border-amber-200 bg-amber-50/20 shadow-xs">
                         <table className="w-full text-[11px] text-left border-collapse font-mono">
@@ -244,13 +312,13 @@ const RenderPassageWithInlineTables = ({ text, tableJson }: { text: string; tabl
     }
 
     const regex = /(\[TABLE(?:[_-]\d+)?\])/gi;
-    const parts = text.split(regex);
+    const parts = resolvedText.split(regex);
     let generalCursorIndex = 0;
 
     return (
         <div className="space-y-2 text-slate-800 text-xs font-medium leading-relaxed bg-white p-3.5 rounded-lg border border-amber-200 max-h-[320px] overflow-y-auto">
             {parts.map((part, index) => {
-                if (part.startsWith('[TABLE')) {
+                if (/^\[TABLE(?:[_-]\d+)?\]$/i.test(part)) {
                     let targetTable = null;
                     const match = part.match(/\[TABLE[_-](\d+)\]/i);
                     if (match) {
@@ -323,6 +391,10 @@ const MultiTableManager = ({
     onUpdateText?: (newVal: string) => void;
 }) => {
     const [tables, setTables] = useState<any[]>(() => parseTablesHelper(value));
+    const [showPasteBox, setShowPasteBox] = useState(false);
+    const [pasteRaw, setPasteRaw] = useState(
+        "[TABLE]\nParticulars | Amount\nDeferred Tax Assets (Dr.) | 1,20,000\nDeferred Tax Liabilities (Cr.) | 2,10,000\n[/TABLE]"
+    );
 
     useEffect(() => {
         const parsed = parseTablesHelper(value);
@@ -343,6 +415,29 @@ const MultiTableManager = ({
             rows: [['', '']]
         };
         updateTables([...tables, newTable]);
+    };
+
+    const handleParseAndAppendBracketTable = () => {
+        let raw = pasteRaw.trim();
+        if (!raw) return;
+        if (!/\[TABLE\]/i.test(raw)) {
+            raw = `[TABLE]\n${raw}\n[/TABLE]`;
+        }
+        const existingJson = tables.length > 0 ? JSON.stringify(tables) : '';
+        const res = parseInlineTableBlocks(raw, existingJson);
+        if (res.addedCount === 0) return;
+        const startIdx = tables.length + 1;
+        updateTables(res.tables);
+        if (textareaId && insertTextAtCursor && onUpdateText) {
+            const tokens: string[] = [];
+            for (let i = startIdx; i <= res.tables.length; i++) {
+                tokens.push(`[TABLE_${i}]`);
+            }
+            if (tokens.length > 0) {
+                insertTextAtCursor(textareaId, ` ${tokens.join(' ')} `, onUpdateText);
+            }
+        }
+        setShowPasteBox(false);
     };
 
     const deleteTable = (index: number) => {
@@ -369,20 +464,62 @@ const MultiTableManager = ({
 
     return (
         <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 my-4 space-y-4">
-            <div className="flex justify-between items-center bg-slate-100/80 p-3 rounded-lg border border-slate-200">
+            <div className="flex justify-between items-center bg-slate-100/80 p-3 rounded-lg border border-slate-200 flex-wrap gap-2">
                 <span className="text-xs font-bold text-slate-700 uppercase tracking-wider">{label}</span>
-                <button
-                    type="button"
-                    onClick={addTable}
-                    className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-bold transition-all flex items-center gap-1 shadow-sm"
-                >
-                    <Plus size={14} /> Add New Table
-                </button>
+                <div className="flex items-center gap-2">
+                    <button
+                        type="button"
+                        onClick={() => setShowPasteBox(!showPasteBox)}
+                        className="px-3 py-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded-lg text-xs font-bold transition-all"
+                    >
+                        + Paste [TABLE] Block
+                    </button>
+                    <button
+                        type="button"
+                        onClick={addTable}
+                        className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-bold transition-all flex items-center gap-1 shadow-sm"
+                    >
+                        <Plus size={14} /> Add New Table
+                    </button>
+                </div>
             </div>
+
+            {showPasteBox && (
+                <div className="p-3 bg-white border border-indigo-200 rounded-lg space-y-2 shadow-xs">
+                    <div className="flex items-center justify-between">
+                        <span className="text-xs font-bold text-indigo-900">
+                            Paste [TABLE]...[/TABLE] Syntax (pipe &quot;|&quot; separated columns)
+                        </span>
+                        <button type="button" onClick={() => setShowPasteBox(false)} className="text-xs text-slate-400 hover:text-slate-700">✕</button>
+                    </div>
+                    <textarea
+                        rows={5}
+                        value={pasteRaw}
+                        onChange={e => setPasteRaw(e.target.value)}
+                        className="w-full p-2 border border-slate-300 rounded font-mono text-xs text-slate-800 outline-none focus:border-indigo-400"
+                    />
+                    <div className="flex justify-end gap-2">
+                        <button
+                            type="button"
+                            onClick={() => setShowPasteBox(false)}
+                            className="px-3 py-1 border border-slate-200 rounded text-xs font-semibold text-slate-600 hover:bg-slate-50"
+                        >
+                            Cancel
+                        </button>
+                        <button
+                            type="button"
+                            onClick={handleParseAndAppendBracketTable}
+                            className="px-3 py-1 bg-indigo-600 hover:bg-indigo-700 text-white rounded text-xs font-bold"
+                        >
+                            Parse &amp; Add Table
+                        </button>
+                    </div>
+                </div>
+            )}
 
             {tables.length === 0 && (
                 <div className="text-center py-6 text-slate-400 text-xs font-medium bg-white border border-dashed border-slate-200 rounded-lg">
-                    No tables added yet. Click "Add New Table" to start.
+                    No tables added yet. Click &quot;+ Paste [TABLE] Block&quot; or &quot;Add New Table&quot; to start.
                 </div>
             )}
 
@@ -511,7 +648,7 @@ export default function AddQuestion() {
 
     const placeTableAfterParagraph = (paraNum: number = 2) => {
         let passage = form.case_scenario_passage || '';
-        passage = passage.replace(/\[TABLE(?:_\d+)?\]/g, '').trim();
+        passage = passage.replace(/\[TABLE(?:[_-]\d+)?\]/gi, '').trim();
 
         let paras = passage.split(/\n\s*\n/).map(p => p.trim()).filter(Boolean);
         if (paras.length < paraNum) {
@@ -644,6 +781,21 @@ export default function AddQuestion() {
                 ? 'NORMAL'
                 : (rawType === 'MCQ' ? 'MCQ' : (rawType === 'CASE_SCENARIO' ? 'CASE_SCENARIO' : 'NORMAL'));
 
+            const rawATable = prefill.official_answer?.answer_table_data || prefill.matched_answer?.answer_table_data || prefill.matched_answer?.structured_table || prefill.answer_table_data;
+            let formattedATableData = '';
+            if (rawATable) {
+                if (typeof rawATable === 'string') {
+                    formattedATableData = rawATable;
+                } else if (Array.isArray(rawATable)) {
+                    formattedATableData = JSON.stringify(rawATable);
+                } else if (rawATable.headers && rawATable.rows) {
+                    formattedATableData = JSON.stringify([{ ...rawATable, type: 'cursor' }]);
+                }
+            }
+            if (formattedATableData) {
+                setShowATable(true);
+            }
+
             setForm(prev => ({
                 ...prev,
                 question_type: mappedType,
@@ -658,7 +810,7 @@ export default function AddQuestion() {
                 case_scenario_passage: prefill.case_scenario_passage || '',
                 correct_answer: prefill.official_answer?.answer_text || prefill.matched_answer?.answer_text || prefill.correct_answer || '',
                 table_data: formattedTableData,
-                answer_table_data: (prefill.official_answer?.answer_table_data || prefill.matched_answer?.answer_table_data || prefill.answer_table_data) ? (typeof (prefill.official_answer?.answer_table_data || prefill.matched_answer?.answer_table_data || prefill.answer_table_data) === 'string' ? (prefill.official_answer?.answer_table_data || prefill.matched_answer?.answer_table_data || prefill.answer_table_data) : JSON.stringify(prefill.official_answer?.answer_table_data || prefill.matched_answer?.answer_table_data || prefill.answer_table_data)) : '',
+                answer_table_data: formattedATableData,
             }));
 
             if (prefill.options && Array.isArray(prefill.options)) {
@@ -723,20 +875,16 @@ export default function AddQuestion() {
 
         setIsSavingToBatch(true);
         try {
-            // Parse tables safely
-            const parsedQTables = parseTablesHelper(form.table_data);
-            const primaryQTable = parsedQTables.length > 0 ? {
-                title: parsedQTables[0].title || 'Accounting Table',
-                headers: parsedQTables[0].headers || [],
-                rows: parsedQTables[0].rows || []
-            } : null;
+            // Auto-parse any inline [TABLE]...[/TABLE] blocks and preserve ALL tables
+            const isScenario = form.question_type === 'CASE_SCENARIO' || !!(form.case_scenario_passage && form.case_scenario_passage.trim());
+            const passageRes = isScenario
+                ? parseInlineTableBlocks(form.case_scenario_passage || '', form.table_data)
+                : { cleanText: form.case_scenario_passage || '', tablesJson: form.table_data, tables: parseTablesHelper(form.table_data), addedCount: 0 };
+            const qTextRes = parseInlineTableBlocks(form.question_text || '', passageRes.tablesJson);
+            const aTextRes = parseInlineTableBlocks(form.correct_answer || '', form.answer_table_data);
 
-            const parsedATables = parseTablesHelper(form.answer_table_data);
-            const primaryATable = parsedATables.length > 0 ? {
-                title: parsedATables[0].title || 'Solution Table',
-                headers: parsedATables[0].headers || [],
-                rows: parsedATables[0].rows || []
-            } : null;
+            const qTablesValue = qTextRes.tables.length > 0 ? qTextRes.tables : null;
+            const aTablesValue = aTextRes.tables.length > 0 ? aTextRes.tables : null;
 
             const targetQId = editingQuestionId || `manual_q_${Date.now()}`;
             const questionToSave: any = {
@@ -746,10 +894,11 @@ export default function AddQuestion() {
                 marks: parseFloat(form.marks) || 1,
                 difficulty: form.difficulty || 'MEDIUM',
                 tags: form.tags || '',
-                question_text: form.question_text,
-                case_scenario_passage: form.case_scenario_passage || '',
-                table_data: primaryQTable,
-                structured_table: primaryQTable,
+                question_text: qTextRes.cleanText,
+                case_scenario_passage: passageRes.cleanText || '',
+                table_data: qTablesValue,
+                structured_table: qTablesValue,
+                ...(isScenario ? { scenario_table_data: qTablesValue } : {}),
                 options: (options || []).map((opt, idx) => ({
                     label: String.fromCharCode(65 + idx),
                     option_key: String.fromCharCode(65 + idx),
@@ -760,24 +909,15 @@ export default function AddQuestion() {
                 })),
                 subquestions: (subQuestions || []).map((sq, sqIdx) => {
                     const sqAns = subAnswers.find(sa => sa.identifier === sq.identifier) || subAnswers[sqIdx];
-                    const sqParsedTables = parseTablesHelper(sq.table_data);
-                    const sqTable = sqParsedTables.length > 0 ? {
-                        title: sqParsedTables[0].title || '',
-                        headers: sqParsedTables[0].headers || [],
-                        rows: sqParsedTables[0].rows || []
-                    } : null;
-
-                    const sqAnsParsedTables = parseTablesHelper(sqAns?.answer_table_data || '');
-                    const sqAnsTable = sqAnsParsedTables.length > 0 ? {
-                        title: sqAnsParsedTables[0].title || '',
-                        headers: sqAnsParsedTables[0].headers || [],
-                        rows: sqAnsParsedTables[0].rows || []
-                    } : null;
+                    const sqTextRes = parseInlineTableBlocks(sq.question_text || '', sq.table_data);
+                    const sqAnsRes = parseInlineTableBlocks(sqAns?.correct_answer || '', sqAns?.answer_table_data || '');
+                    const sqTable = sqTextRes.tables.length > 0 ? sqTextRes.tables : null;
+                    const sqAnsTable = sqAnsRes.tables.length > 0 ? sqAnsRes.tables : null;
 
                     return {
                         identifier: sq.identifier || `${form.q_no || '1'}(${String.fromCharCode(97 + sqIdx)})`,
                         sub_question_number: sq.identifier || `${form.q_no || '1'}(${String.fromCharCode(97 + sqIdx)})`,
-                        question_text: sq.question_text,
+                        question_text: sqTextRes.cleanText,
                         question_type: sq.question_type || 'NORMAL',
                         marks: sq.marks || 1,
                         table_data: sqTable,
@@ -793,8 +933,8 @@ export default function AddQuestion() {
                         is_approved: true,
                         matching_status: 'matched',
                         matched_answer: {
-                            answer_text: sqAns?.correct_answer || '',
-                            solution_text: sqAns?.correct_answer || '',
+                            answer_text: sqAnsRes.cleanText || '',
+                            solution_text: sqAnsRes.cleanText || '',
                             working_notes: '',
                             answer_table_data: sqAnsTable,
                             structured_table: sqAnsTable,
@@ -808,11 +948,11 @@ export default function AddQuestion() {
                 is_approved: true,
                 matching_status: 'matched',
                 matched_answer: {
-                    answer_text: form.correct_answer || '',
-                    solution_text: form.correct_answer || '',
+                    answer_text: aTextRes.cleanText || '',
+                    solution_text: aTextRes.cleanText || '',
                     working_notes: '',
-                    answer_table_data: primaryATable,
-                    structured_table: primaryATable,
+                    answer_table_data: aTablesValue,
+                    structured_table: aTablesValue,
                     confidence_score: 1.0,
                     matching_status: 'matched'
                 }
@@ -1434,7 +1574,7 @@ export default function AddQuestion() {
             return;
         }
 
-        // Merge subQuestions and subAnswers lists index-by-index
+        // Merge subQuestions and subAnswers lists index-by-index, auto-parsing any [TABLE]...[/TABLE] blocks
         const maxLength = Math.max(subQuestions.length, subAnswers.length);
         const mergedParts = Array.from({ length: maxLength }).map((_, idx) => {
             const q = subQuestions[idx] || {
@@ -1450,29 +1590,39 @@ export default function AddQuestion() {
                 correct_answer: '',
                 answer_table_data: ''
             };
+            const sqParsed = parseInlineTableBlocks(q.question_text || '', q.table_data);
+            const saParsed = parseInlineTableBlocks(a.correct_answer || '', a.answer_table_data);
             return {
                 identifier: q.identifier || a.identifier,
-                question_text: q.question_text,
+                question_text: sqParsed.cleanText,
                 question_type: q.question_type,
                 marks: parseInt(q.marks.toString(), 10) || 1,
-                table_data: q.table_data,
-                correct_answer: a.correct_answer,
-                answer_table_data: a.answer_table_data,
+                table_data: sqParsed.tablesJson,
+                correct_answer: saParsed.cleanText,
+                answer_table_data: saParsed.tablesJson,
                 options: q.question_type === 'MCQ' ? q.options : [],
             };
         });
 
+        const passageParsed = form.question_type === 'CASE_SCENARIO'
+            ? parseInlineTableBlocks(form.case_scenario_passage || '', form.table_data)
+            : { cleanText: '', tablesJson: form.table_data, tables: parseTablesHelper(form.table_data), addedCount: 0 };
+        const qParsed = parseInlineTableBlocks(form.question_text || '', passageParsed.tablesJson);
+        const aParsed = parseInlineTableBlocks(form.correct_answer || '', form.answer_table_data);
+
         const payload = {
             ...form,
+            question_text: qParsed.cleanText,
             icai_topic: parseInt(icai.topicId, 10),
             subject: form.subject || null,
             topic: form.topic || null,
             marks: form.marks ? parseInt(form.marks.toString(), 10) : 1,
             status: saveStatus || form.status,
-            table_data: showQTable ? form.table_data : '',
-            answer_table_data: showATable ? form.answer_table_data : '',
+            table_data: (showQTable || qParsed.addedCount > 0 || passageParsed.addedCount > 0) ? qParsed.tablesJson : '',
+            correct_answer: aParsed.cleanText,
+            answer_table_data: (showATable || aParsed.addedCount > 0) ? aParsed.tablesJson : '',
             options: form.question_type === 'MCQ' ? options : [],
-            case_scenario_passage: form.question_type === 'CASE_SCENARIO' ? form.case_scenario_passage : '',
+            case_scenario_passage: form.question_type === 'CASE_SCENARIO' ? passageParsed.cleanText : '',
             parts: mergedParts,
         };
 
@@ -1520,6 +1670,10 @@ export default function AddQuestion() {
 
     const updateSubQuestion = (idx: number, field: string, val: any) => {
         setSubQuestions(prev => prev.map((q, i) => i === idx ? { ...q, [field]: val } : q));
+    };
+
+    const updateSubQuestionFields = (idx: number, fields: Record<string, any>) => {
+        setSubQuestions(prev => prev.map((q, i) => i === idx ? { ...q, ...fields } : q));
     };
 
     const addSubQuestionOption = (qIdx: number) => {
@@ -1590,6 +1744,10 @@ export default function AddQuestion() {
 
     const updateSubAnswer = (idx: number, field: string, val: any) => {
         setSubAnswers(prev => prev.map((a, i) => i === idx ? { ...a, [field]: val } : a));
+    };
+
+    const updateSubAnswerFields = (idx: number, fields: Record<string, any>) => {
+        setSubAnswers(prev => prev.map((a, i) => i === idx ? { ...a, ...fields } : a));
     };
 
     const renderTableData = (tableDataStr: string) => {
@@ -2523,11 +2681,23 @@ export default function AddQuestion() {
                                 <textarea
                                     id="case-scenario-passage-text"
                                     className="w-full min-h-[220px] p-4 border border-amber-200 focus:border-amber-400 focus:ring-2 focus:ring-amber-100 rounded-lg text-sm bg-white outline-none transition-all font-semibold text-slate-700"
-                                    placeholder="Type or paste the main Case Scenario/Passage here. Students will read this text before answering the sub-questions below."
+                                    placeholder="Type or paste the main Case Scenario/Passage here. Supports inline [TABLE]...[/TABLE] blocks."
                                     value={form.case_scenario_passage}
                                     onChange={e => set('case_scenario_passage', e.target.value)}
                                 />
                             )}
+
+                            <BracketTableBanner
+                                text={form.case_scenario_passage}
+                                onConvert={() => {
+                                    const res = parseInlineTableBlocks(form.case_scenario_passage, form.table_data);
+                                    if (res.addedCount > 0) {
+                                        setForm(prev => ({ ...prev, case_scenario_passage: res.cleanText, table_data: res.tablesJson }));
+                                        setShowQTable(true);
+                                        showToast(`✓ Converted ${res.addedCount} [TABLE] block(s) in Case Scenario`);
+                                    }
+                                }}
+                            />
 
                             {/* Case Scenario Toolbar Options */}
                             <div className="flex gap-2 pb-1 flex-wrap items-center">
@@ -2665,13 +2835,26 @@ export default function AddQuestion() {
 
                         {/* Main question textarea — hidden for Case Scenario since passage is the context */}
                         {form.question_type !== 'CASE_SCENARIO' && (
-                            <textarea
-                                id="main-question-text"
-                                className="w-full min-h-[140px] p-4 border border-slate-200 rounded-lg text-sm bg-slate-50 focus:bg-white focus:ring-2 focus:ring-blue-100 outline-none transition-all font-semibold text-slate-700"
-                                placeholder="Type your primary question here..."
-                                value={form.question_text}
-                                onChange={e => set('question_text', e.target.value)}
-                            />
+                            <>
+                                <textarea
+                                    id="main-question-text"
+                                    className="w-full min-h-[140px] p-4 border border-slate-200 rounded-lg text-sm bg-slate-50 focus:bg-white focus:ring-2 focus:ring-blue-100 outline-none transition-all font-semibold text-slate-700"
+                                    placeholder="Type your primary question here. Supports inline [TABLE]...[/TABLE] blocks and [TABLE_1]..."
+                                    value={form.question_text}
+                                    onChange={e => set('question_text', e.target.value)}
+                                />
+                                <BracketTableBanner
+                                    text={form.question_text}
+                                    onConvert={() => {
+                                        const res = parseInlineTableBlocks(form.question_text, form.table_data);
+                                        if (res.addedCount > 0) {
+                                            setForm(prev => ({ ...prev, question_text: res.cleanText, table_data: res.tablesJson }));
+                                            setShowQTable(true);
+                                            showToast(`✓ Converted ${res.addedCount} [TABLE] block(s) into Question Tables`);
+                                        }
+                                    }}
+                                />
+                            </>
                         )}
 
                         {/* Case Scenario hint */}
@@ -2937,16 +3120,26 @@ export default function AddQuestion() {
 
                                                 <textarea
                                                     id={`sub-q-textarea-${pIdx}`}
-                                                    placeholder={isCaseScenario ? "MCQ question text (relating to the passage above)..." : "Sub-question text content..."}
+                                                    placeholder={isCaseScenario ? "MCQ question text (relating to the passage above)..." : "Sub-question text content. Supports [TABLE]...[/TABLE] blocks..."}
                                                     className={`w-full min-h-[70px] p-2.5 border rounded text-xs ${isCaseScenario ? 'border-amber-200 bg-white focus:border-amber-400' : 'border-slate-200 bg-slate-50/50'}`}
                                                     value={part.question_text}
                                                     onChange={e => updateSubQuestion(pIdx, 'question_text', e.target.value)}
+                                                />
+                                                <BracketTableBanner
+                                                    text={part.question_text}
+                                                    onConvert={() => {
+                                                        const res = parseInlineTableBlocks(part.question_text, part.table_data);
+                                                        if (res.addedCount > 0) {
+                                                            updateSubQuestionFields(pIdx, { question_text: res.cleanText, table_data: res.tablesJson });
+                                                            showToast(`✓ Converted ${res.addedCount} [TABLE] block(s) for Part ${part.identifier}`);
+                                                        }
+                                                    }}
                                                 />
 
                                                 <div className="flex gap-2 flex-wrap">
                                                     <button
                                                         type="button"
-                                                        onClick={() => updateSubQuestion(pIdx, 'table_data', hasPartQTable ? '' : JSON.stringify({ headers: ['Column 1'], rows: [['']] }))}
+                                                        onClick={() => updateSubQuestion(pIdx, 'table_data', hasPartQTable ? '' : JSON.stringify([{ type: 'normal', headers: ['Particulars', 'Amount'], rows: [['', '']] }]))}
                                                         className={`px-2.5 py-1 rounded border text-[10px] font-bold transition-all ${hasPartQTable ? 'bg-red-50 text-red-600 border-red-200' : 'bg-blue-50 text-blue-600 border-blue-200'}`}
                                                     >
                                                         {hasPartQTable ? '[-] Remove Table' : '[+] Add Table'}
@@ -3211,9 +3404,20 @@ export default function AddQuestion() {
                         <textarea
                             id="main-correct-answer"
                             className="w-full min-h-[160px] p-4 border border-slate-200 rounded-lg text-sm bg-slate-50 focus:bg-white focus:ring-2 focus:ring-blue-100 outline-none transition-all font-mono text-slate-700"
-                            placeholder="Type suggested solutions / calculations..."
+                            placeholder="Type suggested solutions / calculations. Supports [TABLE]...[/TABLE] blocks and [TABLE_1]..."
                             value={form.correct_answer}
                             onChange={e => set('correct_answer', e.target.value)}
+                        />
+                        <BracketTableBanner
+                            text={form.correct_answer}
+                            onConvert={() => {
+                                const res = parseInlineTableBlocks(form.correct_answer, form.answer_table_data);
+                                if (res.addedCount > 0) {
+                                    setForm(prev => ({ ...prev, correct_answer: res.cleanText, answer_table_data: res.tablesJson }));
+                                    setShowATable(true);
+                                    showToast(`✓ Converted ${res.addedCount} [TABLE] block(s) into Answer Tables`);
+                                }
+                            }}
                         />
 
                         {/* Answer Action Bar: Add Table & Add Sub-Answer side-by-side */}
@@ -3311,17 +3515,27 @@ export default function AddQuestion() {
 
                                                 <textarea
                                                     id={`sub-a-textarea-${pIdx}`}
-                                                    placeholder="Sub-question correct answer/suggested solution..."
+                                                    placeholder="Sub-question correct answer/suggested solution. Supports [TABLE]...[/TABLE] blocks..."
                                                     className="w-full min-h-[80px] p-2.5 border border-slate-200 rounded text-xs bg-slate-50/50 font-mono"
                                                     value={part.correct_answer || ''}
                                                     onChange={e => updateSubAnswer(pIdx, 'correct_answer', e.target.value)}
+                                                />
+                                                <BracketTableBanner
+                                                    text={part.correct_answer || ''}
+                                                    onConvert={() => {
+                                                        const res = parseInlineTableBlocks(part.correct_answer || '', part.answer_table_data);
+                                                        if (res.addedCount > 0) {
+                                                            updateSubAnswerFields(pIdx, { correct_answer: res.cleanText, answer_table_data: res.tablesJson });
+                                                            showToast(`✓ Converted ${res.addedCount} [TABLE] block(s) for Answer ${part.identifier}`);
+                                                        }
+                                                    }}
                                                 />
 
                                                 {/* Sub-answer Action Bar */}
                                                 <div className="flex gap-2 flex-wrap">
                                                     <button
                                                         type="button"
-                                                        onClick={() => updateSubAnswer(pIdx, 'answer_table_data', hasPartATable ? '' : JSON.stringify({ headers: ['Column 1'], rows: [['']] }))}
+                                                        onClick={() => updateSubAnswer(pIdx, 'answer_table_data', hasPartATable ? '' : JSON.stringify([{ type: 'normal', headers: ['Particulars', 'Amount'], rows: [['', '']] }]))}
                                                         className={`px-2.5 py-1 rounded border text-[10px] font-bold transition-all ${hasPartATable ? 'bg-red-50 text-red-600 border-red-200' : 'bg-blue-50 text-blue-600 border-blue-200'}`}
                                                     >
                                                         {hasPartATable ? '[-] Remove Table' : '[+] Add Table'}

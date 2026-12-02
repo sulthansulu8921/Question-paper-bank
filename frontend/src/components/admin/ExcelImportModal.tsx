@@ -108,11 +108,12 @@ export default function ExcelImportModal({ isOpen, onClose, onSuccess: _onSucces
         setIsDragging(false);
         if (e.dataTransfer.files && e.dataTransfer.files[0]) {
             const file = e.dataTransfer.files[0];
-            if (file.name.endsWith('.xlsx') || file.name.endsWith('.xls')) {
+            const lower = file.name.toLowerCase();
+            if (lower.endsWith('.xlsx') || lower.endsWith('.xls') || lower.endsWith('.csv')) {
                 setSelectedFile(file);
                 setImportResult(null);
             } else {
-                alert('Please upload a valid Excel (.xlsx or .xls) file.');
+                alert('Please upload a valid Excel (.xlsx, .xls) or CSV (.csv) file.');
             }
         }
     };
@@ -295,7 +296,7 @@ export default function ExcelImportModal({ isOpen, onClose, onSuccess: _onSucces
                                     }}>RECOMMENDED</span>
                                 </div>
                                 <p style={{ margin: '0.2rem 0 0', fontSize: '0.8rem', color: '#6366f1' }}>
-                                    Contains all 3 types in separate sheets: <b>1_MCQ_Questions</b>, <b>2_Case_Scenarios</b>, <b>3_Descriptive_Problems</b> + Instructions
+                                    Sample Model Only — 25-column <b>Questions</b> sheet supporting <b>MCQs</b>, <b>Case Scenarios</b>, <b>Descriptive Problems</b> &amp; multiple <b>[TABLE]...[/TABLE]</b> blocks
                                 </p>
                             </div>
                             <button
@@ -477,7 +478,7 @@ export default function ExcelImportModal({ isOpen, onClose, onSuccess: _onSucces
                                 borderRadius: '6px'
                             }}>STEP 2</span>
                             <h3 style={{ margin: 0, fontSize: '1rem', fontWeight: 700, color: '#1e293b' }}>
-                                Upload Your Excel Workbook (.xlsx)
+                                Upload Your Excel (.xlsx) or CSV (.csv) File
                             </h3>
                         </div>
 
@@ -505,7 +506,7 @@ export default function ExcelImportModal({ isOpen, onClose, onSuccess: _onSucces
                             <input
                                 ref={fileInputRef}
                                 type="file"
-                                accept=".xlsx,.xls"
+                                accept=".xlsx,.xls,.csv"
                                 style={{ display: 'none' }}
                                 onChange={handleFileChange}
                             />
@@ -548,10 +549,10 @@ export default function ExcelImportModal({ isOpen, onClose, onSuccess: _onSucces
                                         <Upload size={22} />
                                     </div>
                                     <p style={{ margin: 0, fontSize: '0.95rem', fontWeight: 600, color: '#334155' }}>
-                                        Click to browse or drag and drop your Excel file here
+                                        Click to browse or drag and drop your Excel / CSV file here
                                     </p>
                                     <p style={{ margin: 0, fontSize: '0.75rem', color: '#94a3b8' }}>
-                                        Supports .xlsx, .xls (Master 3-in-1 multi-sheet or single template)
+                                        Supports .xlsx, .xls, .csv with inline [TABLE]...[/TABLE] blocks
                                     </p>
                                 </>
                             )}

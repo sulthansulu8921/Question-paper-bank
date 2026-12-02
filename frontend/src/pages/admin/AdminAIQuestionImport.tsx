@@ -44,11 +44,84 @@ interface QuestionImportJob {
 interface AccountingTable {
     title?: string;
     model_type?: string;
+    type?: string;
     headers: string[];
     rows: string[][];
     columns_count?: number;
     rows_count?: number;
 }
+
+const normalizeTablesList = (raw: any): AccountingTable[] => {
+    if (!raw) return [];
+    let parsed = raw;
+    if (typeof parsed === 'string') {
+        try {
+            parsed = JSON.parse(parsed);
+        } catch {
+            return [];
+        }
+    }
+    if (Array.isArray(parsed)) {
+        return parsed.filter((t: any) => t && Array.isArray(t.headers) && t.headers.length > 0);
+    }
+    if (typeof parsed === 'object' && Array.isArray(parsed.headers) && parsed.headers.length > 0) {
+        return [{ ...parsed, type: parsed.type || 'cursor' }];
+    }
+    return [];
+};
+
+const hasValidTables = (raw: any): boolean => normalizeTablesList(raw).length > 0;
+
+const parseBracketTablesFromText = (
+    text: string,
+    existingRaw?: any
+): { cleanText: string; tables: AccountingTable[]; addedCount: number; error?: string } => {
+    const existing = normalizeTablesList(existingRaw);
+    if (!text || !/\[TABLE\]/i.test(text) || !/\[\/TABLE\]/i.test(text)) {
+        return { cleanText: text || '', tables: existing, addedCount: 0 };
+    }
+
+    const newTables: AccountingTable[] = [];
+    let nextIdx = existing.length;
+    let errMsg: string | undefined;
+
+    const cleanText = text.replace(/\[TABLE\]([\s\S]*?)\[\/TABLE\]/gi, (_match, inner) => {
+        const lines = String(inner || '')
+            .split(/\r?\n/)
+            .map((ln) => ln.trim())
+            .filter(Boolean);
+        if (lines.length === 0) {
+            return '';
+        }
+        const grid = lines.map((ln) => ln.split('|').map((c) => c.trim()));
+        const headers = grid[0];
+        if (!headers || headers.length === 0) {
+            errMsg = 'Table header row cannot be empty.';
+            return _match;
+        }
+        const rows = grid.slice(1).map((r) => {
+            if (r.length === headers.length) return r;
+            if (r.length < headers.length) {
+                return [...r, ...Array(headers.length - r.length).fill('')];
+            }
+            return [...r.slice(0, headers.length - 1), r.slice(headers.length - 1).join(' | ')];
+        });
+        nextIdx += 1;
+        newTables.push({
+            type: 'cursor',
+            headers,
+            rows,
+        });
+        return `[TABLE-${nextIdx}]`;
+    });
+
+    return {
+        cleanText: cleanText.trim(),
+        tables: [...existing, ...newTables],
+        addedCount: newTables.length,
+        error: errMsg,
+    };
+};
 
 const TABLE_TEMPLATES: { label: string; model_type: string; table: AccountingTable }[] = [
     {
@@ -148,128 +221,238 @@ const TABLE_TEMPLATES: { label: string; model_type: string; table: AccountingTab
 
 // Helper to parse question text into stem and post-table requirements
 const getQuestionStemAndPost = (q: any) => {
-    if (!q) return { stem: '', post: '' };
-    if (q.post_table_text !== undefined && q.post_table_text !== null && q.post_table_text !== '') {
-        return { stem: q.question_text || '', post: q.post_table_text };
-    }
+    if (!q) return { stem: '', post: '', isInlineMode: false };
     const fullText = q.question_text || '';
-    if (fullText.includes('[TABLE')) {
-        const parts = fullText.split(/\[TABLE(?:_\d+)?\]/i);
-        return { stem: (parts[0] || '').trim(), post: (parts.slice(1).join('\n\n') || '').trim() };
+    const tbls = normalizeTablesList(q.structured_table || q.table_data);
+    if (/\[TABLE(?:[_-]\d+)?\]/i.test(fullText) || tbls.length > 1) {
+        return { stem: fullText, post: '', isInlineMode: true };
     }
-    // If question has an accounting table and text contains multiple paragraphs with follow-up instructions:
-    const hasTable = !!(q.structured_table || q.table_data);
-    if (hasTable && fullText.includes('\n')) {
+    if (q.post_table_text !== undefined && q.post_table_text !== null && q.post_table_text !== '') {
+        return { stem: fullText, post: q.post_table_text, isInlineMode: false };
+    }
+    // If question has a single accounting table and text contains multiple paragraphs with follow-up instructions:
+    if (tbls.length === 1 && fullText.includes('\n')) {
         const paragraphs = fullText.split(/\n\n+/);
         if (paragraphs.length >= 2) {
             const first = paragraphs[0].trim();
             const rest = paragraphs.slice(1).join('\n\n').trim();
             if (/(?:ascertain|calculate|prepare|compute|state|determine|discounted rates|required|you are required|find out|show the)/i.test(rest)) {
-                return { stem: first, post: rest };
+                return { stem: first, post: rest, isInlineMode: false };
             }
         }
     }
-    return { stem: fullText, post: '' };
+    return { stem: fullText, post: '', isInlineMode: true };
 };
 
-function AccountingTableEditor({
+// Helper: Visual Inline Preview rendering [TABLE-1], [TABLE_1], [TABLE] placeholders cleanly
+function InlineTablePreview({
+    text,
+    tableData,
+    title = 'Formatted Preview (Student View)',
+    accent = '#4f46e5',
+}: {
+    text: string;
+    tableData: any;
+    title?: string;
+    accent?: string;
+}) {
+    const tables = normalizeTablesList(tableData);
+    const hasPlaceholder = /\[TABLE(?:[_-]\d+)?\]/i.test(text || '');
+    const [expanded, setExpanded] = useState(true);
+
+    if (tables.length === 0 && !hasPlaceholder) return null;
+
+    const renderTableBlock = (t: AccountingTable, key: string | number, badge?: string) => (
+        <div
+            key={key}
+            style={{
+                margin: '0.6rem 0',
+                border: '1px solid #cbd5e1',
+                borderRadius: '8px',
+                overflow: 'hidden',
+                background: '#ffffff',
+                boxShadow: '0 1px 2px rgba(0,0,0,0.04)',
+            }}
+        >
+            {badge && (
+                <div style={{ padding: '0.2rem 0.6rem', background: '#f1f5f9', borderBottom: '1px solid #e2e8f0', fontSize: '0.68rem', fontWeight: 700, color: '#475569', display: 'flex', justifyContent: 'space-between' }}>
+                    <span>📊 {badge}</span>
+                    <span>{(t.rows || []).length} rows × {(t.headers || []).length} cols</span>
+                </div>
+            )}
+            <div style={{ overflowX: 'auto' }}>
+                <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.78rem' }}>
+                    <thead>
+                        <tr style={{ background: '#1e293b', color: '#ffffff' }}>
+                            {(t.headers || []).map((h, hi) => (
+                                <th key={hi} style={{ padding: '0.45rem 0.65rem', textAlign: 'left', fontWeight: 700, borderRight: '1px solid rgba(255,255,255,0.12)' }}>
+                                    {h}
+                                </th>
+                            ))}
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {(t.rows || []).map((row, ri) => (
+                            <tr key={ri} style={{ background: ri % 2 === 0 ? '#ffffff' : '#f8fafc', borderTop: '1px solid #e2e8f0' }}>
+                                {(t.headers || []).map((_, ci) => (
+                                    <td key={ci} style={{ padding: '0.4rem 0.65rem', color: '#1e293b', borderRight: '1px solid #e2e8f0' }}>
+                                        {(row && row[ci]) ?? ''}
+                                    </td>
+                                ))}
+                            </tr>
+                        ))}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    );
+
+    const renderContent = () => {
+        if (!text) {
+            return tables.map((t, idx) => renderTableBlock(t, `unplaced-${idx}`, `Table #${idx + 1} [TABLE-${idx + 1}]`));
+        }
+        if (!hasPlaceholder) {
+            return (
+                <>
+                    <div style={{ whiteSpace: 'pre-wrap' }}>{text}</div>
+                    {tables.map((t, idx) => renderTableBlock(t, `tail-${idx}`, `Table #${idx + 1}`))}
+                </>
+            );
+        }
+
+        const parts = text.split(/(\[TABLE(?:[_-]\d+)?\])/gi);
+        let seqIdx = 0;
+        const usedIndices = new Set<number>();
+
+        const rendered = parts.map((part, pIdx) => {
+            if (/^\[TABLE(?:[_-]\d+)?\]$/i.test(part)) {
+                const numMatch = part.match(/\d+/);
+                const idx = numMatch ? parseInt(numMatch[0], 10) - 1 : seqIdx++;
+                const t = tables[idx];
+                if (t) {
+                    usedIndices.add(idx);
+                    return renderTableBlock(t, `inline-${pIdx}`, `Table #${idx + 1} (${part})`);
+                }
+                return (
+                    <span key={`missing-${pIdx}`} style={{ display: 'inline-block', padding: '0.15rem 0.45rem', background: '#fef3c7', color: '#92400e', borderRadius: '4px', fontSize: '0.72rem', fontWeight: 700 }}>
+                        {part} (Missing table data)
+                    </span>
+                );
+            }
+            return part ? <span key={`txt-${pIdx}`} style={{ whiteSpace: 'pre-wrap' }}>{part}</span> : null;
+        });
+
+        const leftoverTables = tables
+            .map((t, idx) => ({ t, idx }))
+            .filter(({ idx }) => !usedIndices.has(idx));
+
+        return (
+            <>
+                <div>{rendered}</div>
+                {leftoverTables.map(({ t, idx }) => renderTableBlock(t, `extra-${idx}`, `Table #${idx + 1} [TABLE-${idx + 1}]`))}
+            </>
+        );
+    };
+
+    return (
+        <div style={{ marginTop: '0.55rem', border: `1px solid ${accent}33`, borderRadius: '10px', background: '#fafbff', overflow: 'hidden' }}>
+            <div
+                onClick={() => setExpanded(!expanded)}
+                style={{
+                    padding: '0.4rem 0.75rem',
+                    background: `${accent}0f`,
+                    borderBottom: expanded ? `1px solid ${accent}22` : 'none',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    cursor: 'pointer',
+                    userSelect: 'none',
+                }}
+            >
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', fontSize: '0.76rem', fontWeight: 800, color: accent }}>
+                    <Eye size={14} />
+                    <span>{title}</span>
+                    {tables.length > 0 && (
+                        <span style={{ fontSize: '0.68rem', background: '#ffffff', border: `1px solid ${accent}33`, padding: '0.05rem 0.45rem', borderRadius: '9999px' }}>
+                            {tables.length} {tables.length === 1 ? 'Table' : 'Tables'} Rendered
+                        </span>
+                    )}
+                </div>
+                <span style={{ fontSize: '0.72rem', fontWeight: 700, color: accent }}>
+                    {expanded ? 'Hide Preview ▲' : 'Show Preview ▼'}
+                </span>
+            </div>
+            {expanded && (
+                <div style={{ padding: '0.75rem', fontSize: '0.84rem', lineHeight: 1.5, color: '#1e293b', maxHeight: '420px', overflowY: 'auto' }}>
+                    {renderContent()}
+                </div>
+            )}
+        </div>
+    );
+}
+
+// Helper: Instant banner when user types or pastes [TABLE]...[/TABLE] syntax in any textarea
+function BracketTableConvertBanner({
+    text,
+    onConvert,
+}: {
+    text: string;
+    onConvert: () => void;
+}) {
+    if (!text || !/\[TABLE\][\s\S]*?\[\/TABLE\]/i.test(text)) return null;
+    const matches = text.match(/\[TABLE\][\s\S]*?\[\/TABLE\]/gi) || [];
+    return (
+        <div style={{
+            marginTop: '0.4rem',
+            padding: '0.5rem 0.75rem',
+            background: '#eef2ff',
+            border: '1px solid #a5b4fc',
+            borderRadius: '8px',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            flexWrap: 'wrap',
+            gap: '0.5rem',
+        }}>
+            <span style={{ fontSize: '0.78rem', fontWeight: 700, color: '#3730a3' }}>
+                ✨ Detected {matches.length} inline <code>[TABLE]...[/TABLE]</code> block{matches.length > 1 ? 's' : ''} in text
+            </span>
+            <button
+                type="button"
+                onClick={onConvert}
+                style={{
+                    background: '#4f46e5',
+                    color: '#ffffff',
+                    border: 'none',
+                    borderRadius: '6px',
+                    padding: '0.3rem 0.75rem',
+                    fontSize: '0.75rem',
+                    fontWeight: 700,
+                    cursor: 'pointer',
+                }}
+            >
+                Convert to Editable Table{matches.length > 1 ? 's' : ''} →
+            </button>
+        </div>
+    );
+}
+
+function SingleAccountingTableEditor({
     table,
     onChange,
+    onDelete,
     label = 'Financial / Accounting Table',
+    tableIndex = 0,
+    totalTables = 1,
 }: {
-    table: AccountingTable | null | undefined;
-    onChange: (t: AccountingTable | null) => void;
+    table: AccountingTable;
+    onChange: (t: AccountingTable) => void;
+    onDelete: () => void;
     label?: string;
+    tableIndex?: number;
+    totalTables?: number;
 }) {
     const [showTemplatePicker, setShowTemplatePicker] = useState(false);
-
-    if (!table || !Array.isArray(table.headers) || table.headers.length === 0) {
-        return (
-            <div style={{ marginTop: '0.6rem', padding: '0.85rem', background: '#f8fafc', border: '1px dashed #cbd5e1', borderRadius: '10px' }}>
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.5rem' }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.825rem', color: '#475569', fontWeight: 600 }}>
-                        <FileSpreadsheet size={16} color="#64748b" />
-                        <span>No table attached to {label.toLowerCase()}</span>
-                    </div>
-                    <div style={{ position: 'relative' }}>
-                        <button
-                            type="button"
-                            onClick={() => setShowTemplatePicker(!showTemplatePicker)}
-                            style={{
-                                background: '#eef2ff',
-                                color: '#4f46e5',
-                                border: '1px solid #c7d2fe',
-                                padding: '0.35rem 0.75rem',
-                                borderRadius: '6px',
-                                fontSize: '0.785rem',
-                                fontWeight: 700,
-                                cursor: 'pointer',
-                                display: 'flex',
-                                alignItems: 'center',
-                                gap: '0.4rem'
-                            }}
-                        >
-                            <span>+ Insert Accounting Table</span>
-                        </button>
-
-                        {showTemplatePicker && (
-                            <div style={{
-                                position: 'absolute',
-                                right: 0,
-                                top: '100%',
-                                marginTop: '4px',
-                                background: '#ffffff',
-                                border: '1px solid #cbd5e1',
-                                borderRadius: '8px',
-                                boxShadow: '0 10px 25px -5px rgba(0,0,0,0.15)',
-                                zIndex: 50,
-                                width: '280px',
-                                padding: '0.4rem',
-                                display: 'flex',
-                                flexDirection: 'column',
-                                gap: '2px'
-                            }}>
-                                <div style={{ padding: '0.35rem 0.5rem', fontSize: '0.725rem', fontWeight: 700, color: '#94a3b8', textTransform: 'uppercase' }}>
-                                    Select CA Accounting Model:
-                                </div>
-                                {TABLE_TEMPLATES.map((tmpl, tIdx) => (
-                                    <button
-                                        key={tIdx}
-                                        type="button"
-                                        onClick={() => {
-                                            onChange(JSON.parse(JSON.stringify(tmpl.table)));
-                                            setShowTemplatePicker(false);
-                                        }}
-                                        style={{
-                                            textAlign: 'left',
-                                            padding: '0.45rem 0.6rem',
-                                            background: 'none',
-                                            border: 'none',
-                                            borderRadius: '6px',
-                                            fontSize: '0.8rem',
-                                            color: '#1e293b',
-                                            fontWeight: 600,
-                                            cursor: 'pointer',
-                                            display: 'flex',
-                                            flexDirection: 'column',
-                                            transition: 'background 0.15s ease'
-                                        }}
-                                        onMouseEnter={(e) => (e.currentTarget.style.background = '#f1f5f9')}
-                                        onMouseLeave={(e) => (e.currentTarget.style.background = 'none')}
-                                    >
-                                        <span>{tmpl.label}</span>
-                                        <span style={{ fontSize: '0.7rem', color: '#64748b', fontWeight: 400 }}>
-                                            {tmpl.table.headers.join(' | ')}
-                                        </span>
-                                    </button>
-                                ))}
-                            </div>
-                        )}
-                    </div>
-                </div>
-            </div>
-        );
-    }
 
     // Determine model type badge text
     const modelBadge = table.headers.length === 4 && /particulars/i.test(table.headers[0] || '') && /particulars/i.test(table.headers[2] || '')
@@ -370,7 +553,6 @@ function AccountingTableEditor({
         if (trimmed.includes('?') || trimmed.toLowerCase().includes('uncertain') || trimmed === '[?]') {
             return true;
         }
-        // Do NOT flag textual particulars or descriptive columns
         if (/particulars|description|account|item|detail|narration|head/i.test(colHeader || '')) {
             return false;
         }
@@ -387,7 +569,7 @@ function AccountingTableEditor({
     };
 
     return (
-        <div style={{ marginTop: '0.75rem', border: '1px solid #cbd5e1', borderRadius: '10px', background: '#ffffff', overflow: 'hidden', boxShadow: '0 1px 3px rgba(0,0,0,0.05)' }}>
+        <div style={{ marginTop: '0.6rem', border: '1px solid #cbd5e1', borderRadius: '10px', background: '#ffffff', overflow: 'hidden', boxShadow: '0 1px 3px rgba(0,0,0,0.05)' }}>
             {/* Table Control Header */}
             <div style={{
                 background: '#f8fafc',
@@ -399,9 +581,12 @@ function AccountingTableEditor({
                 flexWrap: 'wrap',
                 gap: '0.5rem'
             }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                    <span style={{ fontSize: '0.825rem', fontWeight: 800, color: '#1e293b' }}>
-                        📊 {label}
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+                    <span style={{ fontSize: '0.8rem', fontWeight: 800, color: '#1e293b' }}>
+                        📊 {totalTables > 1 ? `${label} #${tableIndex + 1}` : label}
+                    </span>
+                    <span style={{ fontSize: '0.68rem', fontWeight: 800, background: '#dcfce7', color: '#15803d', padding: '0.12rem 0.45rem', borderRadius: '4px', fontFamily: 'monospace' }}>
+                        [TABLE-{tableIndex + 1}]
                     </span>
                     <span style={{ fontSize: '0.7rem', fontWeight: 700, background: '#e0e7ff', color: '#4338ca', padding: '0.15rem 0.5rem', borderRadius: '4px' }}>
                         {modelBadge}
@@ -488,8 +673,8 @@ function AccountingTableEditor({
                     <button
                         type="button"
                         onClick={() => {
-                            if (window.confirm('Delete this table entirely?')) {
-                                onChange(null);
+                            if (window.confirm('Delete this table?')) {
+                                onDelete();
                             }
                         }}
                         style={{ background: '#fee2e2', border: '1px solid #fecaca', padding: '0.25rem 0.5rem', borderRadius: '5px', fontSize: '0.75rem', fontWeight: 600, color: '#b91c1c', cursor: 'pointer' }}
@@ -615,6 +800,257 @@ function AccountingTableEditor({
                     </tbody>
                 </table>
             </div>
+        </div>
+    );
+}
+
+function AccountingTableEditor({
+    table,
+    onChange,
+    label = 'Financial / Accounting Table',
+    textValue,
+    onTextChange,
+}: {
+    table: AccountingTable | AccountingTable[] | null | undefined;
+    onChange: (t: any, updatedText?: string) => void;
+    label?: string;
+    textValue?: string;
+    onTextChange?: (nextText: string) => void;
+}) {
+    const [showTemplatePicker, setShowTemplatePicker] = useState(false);
+    const [showPasteModal, setShowPasteModal] = useState(false);
+    const [pasteText, setPasteText] = useState(
+        "[TABLE]\nParticulars | Amount\nDeferred Tax Assets (Dr.) | 1,20,000\nDeferred Tax Liabilities (Cr.) | 2,10,000\n[/TABLE]"
+    );
+    const [pasteErr, setPasteErr] = useState<string | null>(null);
+
+    const tables = normalizeTablesList(table);
+
+    const handleAddParsedBracketTable = () => {
+        setPasteErr(null);
+        let raw = pasteText.trim();
+        if (!raw) {
+            setPasteErr('Please enter table lines separated by |.');
+            return;
+        }
+        // Auto-wrap in [TABLE]...[/TABLE] if user pasted pipe rows without tags
+        if (!/\[TABLE\]/i.test(raw)) {
+            raw = `[TABLE]\n${raw}\n[/TABLE]`;
+        }
+        const res = parseBracketTablesFromText(raw, tables);
+        if (res.error) {
+            setPasteErr(res.error);
+            return;
+        }
+        if (res.addedCount === 0) {
+            setPasteErr('Could not parse any valid rows. First line = headers, next lines = rows with |.');
+            return;
+        }
+        let nextText: string | undefined;
+        if (textValue !== undefined) {
+            let working = textValue;
+            for (let idx = tables.length + 1; idx <= res.tables.length; idx++) {
+                const token = `[TABLE-${idx}]`;
+                if (!working.includes(token)) {
+                    const sep = working && !working.endsWith('\n') ? '\n\n' : '';
+                    working = `${working}${sep}${token}`;
+                }
+            }
+            if (working !== textValue) {
+                nextText = working;
+            }
+        }
+        onChange(res.tables, nextText);
+        if (nextText !== undefined && onTextChange) {
+            onTextChange(nextText);
+        }
+        setShowPasteModal(false);
+    };
+
+    const appendTemplateTable = (tmpl: typeof TABLE_TEMPLATES[0]) => {
+        const cloned: AccountingTable = { ...JSON.parse(JSON.stringify(tmpl.table)), type: 'cursor' };
+        const updated = [...tables, cloned];
+        let nextText: string | undefined;
+        if (textValue !== undefined) {
+            const nextToken = `[TABLE-${updated.length}]`;
+            const sep = textValue && !textValue.endsWith('\n') ? '\n\n' : '';
+            if (!textValue.includes(nextToken)) {
+                nextText = `${textValue}${sep}${nextToken}`;
+            }
+        }
+        onChange(updated, nextText);
+        if (nextText !== undefined && onTextChange) {
+            onTextChange(nextText);
+        }
+        setShowTemplatePicker(false);
+    };
+
+    const renderAddControls = () => (
+        <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap', position: 'relative' }}>
+            <button
+                type="button"
+                onClick={() => {
+                    setShowPasteModal(!showPasteModal);
+                    setShowTemplatePicker(false);
+                }}
+                style={{
+                    background: '#f5f3ff',
+                    color: '#6d28d9',
+                    border: '1px solid #ddd6fe',
+                    padding: '0.32rem 0.65rem',
+                    borderRadius: '6px',
+                    fontSize: '0.76rem',
+                    fontWeight: 700,
+                    cursor: 'pointer',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '0.35rem',
+                }}
+            >
+                <span>+ Paste [TABLE]...[/TABLE]</span>
+            </button>
+
+            <button
+                type="button"
+                onClick={() => {
+                    setShowTemplatePicker(!showTemplatePicker);
+                    setShowPasteModal(false);
+                }}
+                style={{
+                    background: '#eef2ff',
+                    color: '#4f46e5',
+                    border: '1px solid #c7d2fe',
+                    padding: '0.32rem 0.7rem',
+                    borderRadius: '6px',
+                    fontSize: '0.76rem',
+                    fontWeight: 700,
+                    cursor: 'pointer',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '0.35rem',
+                }}
+            >
+                <span>{tables.length > 0 ? `+ Add Table (#${tables.length + 1})` : '+ Insert Accounting Table'}</span>
+            </button>
+
+            {showTemplatePicker && (
+                <div style={{
+                    position: 'absolute',
+                    right: 0,
+                    top: '100%',
+                    marginTop: '4px',
+                    background: '#ffffff',
+                    border: '1px solid #cbd5e1',
+                    borderRadius: '8px',
+                    boxShadow: '0 10px 25px -5px rgba(0,0,0,0.15)',
+                    zIndex: 60,
+                    width: '280px',
+                    padding: '0.4rem',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '2px'
+                }}>
+                    <div style={{ padding: '0.35rem 0.5rem', fontSize: '0.725rem', fontWeight: 700, color: '#94a3b8', textTransform: 'uppercase' }}>
+                        Select CA Accounting Model:
+                    </div>
+                    {TABLE_TEMPLATES.map((tmpl, tIdx) => (
+                        <button
+                            key={tIdx}
+                            type="button"
+                            onClick={() => appendTemplateTable(tmpl)}
+                            style={{
+                                textAlign: 'left',
+                                padding: '0.45rem 0.6rem',
+                                background: 'none',
+                                border: 'none',
+                                borderRadius: '6px',
+                                fontSize: '0.8rem',
+                                color: '#1e293b',
+                                fontWeight: 600,
+                                cursor: 'pointer',
+                                display: 'flex',
+                                flexDirection: 'column',
+                                transition: 'background 0.15s ease'
+                            }}
+                            onMouseEnter={(e) => (e.currentTarget.style.background = '#f1f5f9')}
+                            onMouseLeave={(e) => (e.currentTarget.style.background = 'none')}
+                        >
+                            <span>{tmpl.label}</span>
+                            <span style={{ fontSize: '0.7rem', color: '#64748b', fontWeight: 400 }}>
+                                {tmpl.table.headers.join(' | ')}
+                            </span>
+                        </button>
+                    ))}
+                </div>
+            )}
+        </div>
+    );
+
+    const renderPasteBox = () => showPasteModal && (
+        <div style={{ marginTop: '0.6rem', padding: '0.75rem', background: '#f8fafc', border: '1px solid #c7d2fe', borderRadius: '8px' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.4rem' }}>
+                <span style={{ fontSize: '0.76rem', fontWeight: 700, color: '#3730a3' }}>
+                    Paste [TABLE]...[/TABLE] Syntax (columns separated by &quot;|&quot;)
+                </span>
+                <button type="button" onClick={() => setShowPasteModal(false)} style={{ background: 'none', border: 'none', color: '#64748b', cursor: 'pointer', fontSize: '0.8rem' }}>✕</button>
+            </div>
+            <textarea
+                rows={5}
+                value={pasteText}
+                onChange={(e) => setPasteText(e.target.value)}
+                style={{ width: '100%', padding: '0.5rem', borderRadius: '6px', border: '1px solid #cbd5e1', fontFamily: 'monospace', fontSize: '0.78rem', lineHeight: 1.45 }}
+            />
+            {pasteErr && <div style={{ color: '#dc2626', fontSize: '0.74rem', marginTop: '0.25rem' }}>{pasteErr}</div>}
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem', marginTop: '0.45rem' }}>
+                <button type="button" onClick={() => setShowPasteModal(false)} style={{ padding: '0.25rem 0.65rem', fontSize: '0.74rem', borderRadius: '5px', border: '1px solid #cbd5e1', background: '#ffffff', cursor: 'pointer' }}>Cancel</button>
+                <button type="button" onClick={handleAddParsedBracketTable} style={{ padding: '0.25rem 0.75rem', fontSize: '0.74rem', fontWeight: 700, borderRadius: '5px', border: 'none', background: '#4f46e5', color: '#ffffff', cursor: 'pointer' }}>
+                    Add Table to {label}
+                </button>
+            </div>
+        </div>
+    );
+
+    if (tables.length === 0) {
+        return (
+            <div style={{ marginTop: '0.6rem', padding: '0.85rem', background: '#f8fafc', border: '1px dashed #cbd5e1', borderRadius: '10px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.5rem' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.825rem', color: '#475569', fontWeight: 600 }}>
+                        <FileSpreadsheet size={16} color="#64748b" />
+                        <span>No table attached to {label.toLowerCase()}</span>
+                    </div>
+                    {renderAddControls()}
+                </div>
+                {renderPasteBox()}
+            </div>
+        );
+    }
+
+    return (
+        <div style={{ marginTop: '0.6rem' }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.5rem', marginBottom: '0.35rem' }}>
+                <span style={{ fontSize: '0.76rem', fontWeight: 800, color: '#334155' }}>
+                    📊 {label} ({tables.length} {tables.length === 1 ? 'Table' : 'Tables'})
+                </span>
+                {renderAddControls()}
+            </div>
+            {renderPasteBox()}
+            {tables.map((tbl, tIdx) => (
+                <SingleAccountingTableEditor
+                    key={tIdx}
+                    table={tbl}
+                    label={label}
+                    tableIndex={tIdx}
+                    totalTables={tables.length}
+                    onChange={(updatedSingle) => {
+                        const nextList = tables.map((item, idx) => (idx === tIdx ? updatedSingle : item));
+                        onChange(nextList);
+                    }}
+                    onDelete={() => {
+                        const nextList = tables.filter((_, idx) => idx !== tIdx);
+                        onChange(nextList.length > 0 ? nextList : null);
+                    }}
+                />
+            ))}
         </div>
     );
 }
@@ -946,7 +1382,13 @@ export default function AdminAIQuestionImport() {
                         }
                         fullBatch.batch_payload = payload;
                         fullBatch.extracted_payload = payload;
-                        const isExcel = (fullBatch.name?.toLowerCase().includes('.xls') || fullBatch.name?.toLowerCase().includes('excel') || !fullBatch.documents?.length);
+                        const isExcel = (
+                            payload?.source_format === 'EXCEL' ||
+                            fullBatch.name?.toLowerCase().includes('.xls') ||
+                            fullBatch.name?.toLowerCase().includes('.csv') ||
+                            fullBatch.name?.toLowerCase().includes('excel') ||
+                            !fullBatch.documents?.length
+                        );
                         setActiveBatch(fullBatch);
                         setActiveJob({
                             id: fullBatch.id,
@@ -1316,10 +1758,10 @@ export default function AdminAIQuestionImport() {
         }
     };
 
-    // Direct Excel (.xlsx) Import to Verification Workspace
+    // Direct Excel (.xlsx / .xls) or CSV (.csv) Import to Verification Workspace
     const handleUploadExcelToVerification = async () => {
         if (!excelFile) {
-            showToast('Please select or drop an Excel (.xlsx) file first.');
+            showToast('Please select or drop an Excel (.xlsx / .csv) file first.');
             return;
         }
         setIsUploadingExcel(true);
@@ -1341,7 +1783,8 @@ export default function AdminAIQuestionImport() {
 
             const resData = resp.data;
             const batchId = resData.batch_id;
-            showToast(`✓ Excel imported! ${resData.total_questions || 0} questions (${resData.table_count || 0} financial tables) loaded into verification workspace.`);
+            const tblCount = resData.tables_count ?? resData.table_count ?? 0;
+            showToast(`✓ File imported! ${resData.total_questions || 0} questions (${tblCount} financial tables) loaded into verification workspace.`);
 
             if (batchId) {
                 // Fetch full batch details & payload
@@ -1403,7 +1846,8 @@ export default function AdminAIQuestionImport() {
 
     const handleDownloadExcelTemplate = async (templateType: 'master' | 'descriptive' | 'case_scenario' | 'mcq') => {
         try {
-            const response = await api.get(`/materials/questions/export-excel/?template_type=${templateType}`, {
+            const mappedType = templateType === 'master' ? 'all' : templateType;
+            const response = await api.get(`/materials/questions/download-template/?type=${mappedType}`, {
                 responseType: 'blob'
             });
             const blob = new Blob([response.data], {
@@ -1497,28 +1941,23 @@ export default function AdminAIQuestionImport() {
                 return;
             }
 
-            let tableObj = q.structured_table || q.table_data || null;
-            if (typeof tableObj === 'string') {
-                try { tableObj = JSON.parse(tableObj); } catch { tableObj = null; }
-            }
+            const qTables = normalizeTablesList(q.structured_table || q.table_data);
+            const tableObj = qTables.length > 0 ? qTables : null;
+
+            const scenTables = normalizeTablesList(q.scenario_table_data);
+            const scenarioTableObj = scenTables.length > 0 ? scenTables : null;
 
             const ans = q.matched_answer || q.official_answer || {};
-            let ansTableObj = ans.structured_table || ans.answer_table_data || ans.solution_table || null;
-            if (typeof ansTableObj === 'string') {
-                try { ansTableObj = JSON.parse(ansTableObj); } catch { ansTableObj = null; }
-            }
+            const ansTables = normalizeTablesList(ans.structured_table || ans.answer_table_data || ans.solution_table);
+            const ansTableObj = ansTables.length > 0 ? ansTables : null;
 
             const rawSubqs = q.subquestions || q.sub_questions || [];
             const subqs = rawSubqs.map((sq: any, sIdx: number) => {
-                let sqTable = sq.structured_table || sq.table_data || null;
-                if (typeof sqTable === 'string') {
-                    try { sqTable = JSON.parse(sqTable); } catch { sqTable = null; }
-                }
+                const sqTables = normalizeTablesList(sq.structured_table || sq.table_data);
+                const sqTable = sqTables.length > 0 ? sqTables : null;
                 const sqAns = sq.matched_answer || sq.official_answer || {};
-                let sqAnsTable = sqAns.structured_table || sqAns.answer_table_data || null;
-                if (typeof sqAnsTable === 'string') {
-                    try { sqAnsTable = JSON.parse(sqAnsTable); } catch { sqAnsTable = null; }
-                }
+                const sqAnsTables = normalizeTablesList(sqAns.structured_table || sqAns.answer_table_data);
+                const sqAnsTable = sqAnsTables.length > 0 ? sqAnsTables : null;
                 const sqOpts = (sq.options || []).map((opt: any, oIdx: number) => {
                     const label = opt.label || opt.option_key || String.fromCharCode(65 + oIdx);
                     const optText = opt.text ?? opt.option_text ?? '';
@@ -1620,6 +2059,7 @@ export default function AdminAIQuestionImport() {
                 section_name: q.section_name || defaultSecName,
                 case_scenario_passage: q.case_scenario_passage || '',
                 options: normalizedOpts,
+                scenario_table_data: scenarioTableObj,
                 structured_table: tableObj,
                 table_data: tableObj,
                 subquestions: subqs,
@@ -1744,13 +2184,17 @@ export default function AdminAIQuestionImport() {
 
     const isExcelBatch = useMemo(() => {
         if (activeBatch) {
+            const payload = activeBatch.extracted_payload || activeBatch.batch_payload;
+            if (payload?.source_format === 'EXCEL') return true;
             const name = (activeBatch.name || '').toLowerCase();
             const docName = (activeBatch.documents?.[0]?.filename || '').toLowerCase();
-            return name.includes('.xls') || name.includes('excel') || docName.includes('.xls') || !activeBatch.documents?.length;
+            return name.includes('.xls') || name.includes('.csv') || name.includes('excel') || docName.includes('.xls') || docName.includes('.csv') || !activeBatch.documents?.length;
         }
         if (activeJob) {
+            const payload = activeJob.extracted_payload;
+            if (payload?.source_format === 'EXCEL') return true;
             const docName = (activeJob.question_pdf_filename || '').toLowerCase();
-            return docName.includes('.xls') || (activeJob.ai_provider || '').toLowerCase().includes('excel');
+            return docName.includes('.xls') || docName.includes('.csv') || (activeJob.ai_provider || '').toLowerCase().includes('excel');
         }
         return false;
     }, [activeBatch, activeJob]);
@@ -1758,12 +2202,16 @@ export default function AdminAIQuestionImport() {
     const totalTablesCount = useMemo(() => {
         let count = 0;
         allQuestions.forEach(q => {
-            if (q.table_data || q.structured_table || q.scenario_table_data) count++;
-            if (q.matched_answer?.structured_table || q.matched_answer?.answer_table_data || q.official_answer?.structured_table || q.official_answer?.answer_table_data) count++;
+            const qTableCount = normalizeTablesList(q.table_data || q.structured_table).length;
+            const scenTableCount = normalizeTablesList(q.scenario_table_data).length;
+            count += qTableCount > 0 ? Math.max(qTableCount, scenTableCount) : scenTableCount;
+            const ans = q.matched_answer || q.official_answer;
+            count += normalizeTablesList(ans?.structured_table || ans?.answer_table_data || ans?.solution_table).length;
             const subList = q.subquestions || q.sub_questions || [];
             subList.forEach((sq: any) => {
-                if (sq.table_data || sq.structured_table) count++;
-                if (sq.matched_answer?.structured_table || sq.matched_answer?.answer_table_data || sq.official_answer?.structured_table || sq.official_answer?.answer_table_data) count++;
+                count += normalizeTablesList(sq.table_data || sq.structured_table).length;
+                const sqAns = sq.matched_answer || sq.official_answer;
+                count += normalizeTablesList(sqAns?.structured_table || sqAns?.answer_table_data).length;
             });
         });
         return count;
@@ -1946,16 +2394,20 @@ export default function AdminAIQuestionImport() {
     };
 
     // Derived stem and post-table requirements for current active question
-    const { stem: stemText, post: postText } = useMemo(() => {
+    const { stem: stemText, post: postText, isInlineMode } = useMemo(() => {
         return getQuestionStemAndPost(currentQuestion);
     }, [currentQuestion?.question_text, currentQuestion?.post_table_text, currentQuestion?.structured_table, currentQuestion?.table_data]);
 
     const handleStemChange = (newStem: string) => {
-        updateQuestionField('question_text', newStem);
+        if (!isInlineMode && postText && !(currentQuestion?.post_table_text)) {
+            updateQuestionMultipleFields({ question_text: newStem, post_table_text: postText });
+        } else {
+            updateQuestionField('question_text', newStem);
+        }
     };
 
     const handlePostChange = (newPost: string) => {
-        updateQuestionField('post_table_text', newPost);
+        updateQuestionMultipleFields({ question_text: stemText, post_table_text: newPost });
     };
 
     const getWorkingPayload = () => {
@@ -1988,6 +2440,68 @@ export default function AdminAIQuestionImport() {
                         }
                         if (field === 'table_data') {
                             subList[sqIdx].structured_table = value;
+                        }
+                    }
+                    q.subquestions = subList;
+                    q.sub_questions = subList;
+                    break;
+                }
+            }
+        }
+        commitWorkingPayload(payload);
+    };
+
+    // Update multiple fields on a specific subquestion atomically
+    const updateSubQuestionMultipleFields = (sqIdx: number, fieldsObj: Record<string, any>) => {
+        if ((!activeJob && !activeBatch) || !currentQuestion) return;
+        const payload = getWorkingPayload();
+        if (!payload) return;
+        for (const sec of payload.sections || []) {
+            for (const q of sec.questions || []) {
+                if (q.question_id === currentQuestion.question_id) {
+                    const subList = q.subquestions || q.sub_questions || [];
+                    if (subList[sqIdx]) {
+                        for (const [k, v] of Object.entries(fieldsObj)) {
+                            subList[sqIdx][k] = v;
+                            if (k === 'structured_table') subList[sqIdx].table_data = v;
+                            if (k === 'table_data') subList[sqIdx].structured_table = v;
+                        }
+                    }
+                    q.subquestions = subList;
+                    q.sub_questions = subList;
+                    break;
+                }
+            }
+        }
+        commitWorkingPayload(payload);
+    };
+
+    // Update multiple answer fields on a specific subquestion atomically
+    const updateSubQuestionAnswerMultipleFields = (sqIdx: number, fieldsObj: Record<string, any>) => {
+        if ((!activeJob && !activeBatch) || !currentQuestion) return;
+        const payload = getWorkingPayload();
+        if (!payload) return;
+        for (const sec of payload.sections || []) {
+            for (const q of sec.questions || []) {
+                if (q.question_id === currentQuestion.question_id) {
+                    const subList = q.subquestions || q.sub_questions || [];
+                    if (subList[sqIdx]) {
+                        if (!subList[sqIdx].matched_answer) subList[sqIdx].matched_answer = {};
+                        if (!subList[sqIdx].official_answer) subList[sqIdx].official_answer = {};
+                        for (const [k, v] of Object.entries(fieldsObj)) {
+                            subList[sqIdx].matched_answer[k] = v;
+                            subList[sqIdx].official_answer[k] = v;
+                            if (k === 'solution_text') {
+                                subList[sqIdx].matched_answer.answer_text = v;
+                                subList[sqIdx].official_answer.answer_text = v;
+                                subList[sqIdx].correct_answer = v;
+                            }
+                            if (k === 'structured_table' || k === 'answer_table_data') {
+                                subList[sqIdx].matched_answer.structured_table = v;
+                                subList[sqIdx].matched_answer.answer_table_data = v;
+                                subList[sqIdx].official_answer.structured_table = v;
+                                subList[sqIdx].official_answer.answer_table_data = v;
+                            }
                         }
                     }
                     q.subquestions = subList;
@@ -2263,11 +2777,11 @@ export default function AdminAIQuestionImport() {
             };
         }
         const subCount = (q.subquestions || []).length;
-        const hasTable = !!(q.structured_table || q.table_data);
+        const tblCount = normalizeTablesList(q.structured_table || q.table_data).length;
         return {
             status: 'valid',
             label: 'Theory Format Valid',
-            message: `Descriptive Question • ${q.marks || 0} Marks${subCount > 0 ? ` • ${subCount} Subparts` : ''}${hasTable ? ' • Accounting Table attached' : ''}.`
+            message: `Descriptive Question • ${q.marks || 0} Marks${subCount > 0 ? ` • ${subCount} Subparts` : ''}${tblCount > 0 ? ` • ${tblCount} Accounting ${tblCount === 1 ? 'Table' : 'Tables'} attached` : ''}.`
         };
     };
 
@@ -2359,12 +2873,6 @@ export default function AdminAIQuestionImport() {
     const handleApproveAll = async () => {
         if (!activeJob && !activeBatch) return;
         try {
-            if (activeBatch) {
-                await api.post(`/materials/import-batches/${activeBatch.id}/approve/`, { approve_all: true });
-            } else if (activeJob) {
-                await api.post(`/materials/import-jobs/${activeJob.id}/approve/`, { approve_all: true });
-            }
-            // update local state
             const payload = JSON.parse(JSON.stringify(activeJob?.extracted_payload || activeBatch?.extracted_payload || activeBatch?.batch_payload || {}));
             for (const sec of payload.sections || []) {
                 for (const q of sec.questions || []) {
@@ -2375,6 +2883,13 @@ export default function AdminAIQuestionImport() {
                         }
                     }
                 }
+            }
+            if (activeBatch) {
+                await api.put(`/materials/import-batches/${activeBatch.id}/payload/`, { payload });
+                await api.post(`/materials/import-batches/${activeBatch.id}/approve/`, { approve_all: true });
+            } else if (activeJob) {
+                await api.put(`/materials/import-jobs/${activeJob.id}/payload/`, { payload });
+                await api.post(`/materials/import-jobs/${activeJob.id}/approve/`, { approve_all: true });
             }
             if (activeJob) {
                 setActiveJob(prev => prev ? { ...prev, extracted_payload: payload } : null);
@@ -2524,7 +3039,11 @@ export default function AdminAIQuestionImport() {
 
         setIsPublishing(true);
         try {
+            const payloadToSave = getWorkingPayload();
             if (activeBatch) {
+                if (payloadToSave) {
+                    await api.put(`/materials/import-batches/${activeBatch.id}/payload/`, { payload: payloadToSave });
+                }
                 const resp = await api.post(`/materials/import-batches/${activeBatch.id}/publish/`, {
                     approved_only: true
                 });
@@ -2532,6 +3051,9 @@ export default function AdminAIQuestionImport() {
                 const updated = (await api.get(`/materials/import-batches/${activeBatch.id}/`)).data;
                 setActiveBatch(updated);
             } else if (activeJob) {
+                if (payloadToSave) {
+                    await api.put(`/materials/import-jobs/${activeJob.id}/payload/`, { payload: payloadToSave });
+                }
                 const resp = await api.post(`/materials/import-jobs/${activeJob.id}/publish/`, {
                     approved_only: true
                 });
@@ -2550,12 +3072,13 @@ export default function AdminAIQuestionImport() {
 
     // Delete question from draft
     const handleDeleteQuestion = (qId: string) => {
-        if (!activeJob || !confirm("Remove this question from the draft?")) return;
-        const payload = JSON.parse(JSON.stringify(activeJob.extracted_payload));
+        if ((!activeJob && !activeBatch) || !confirm("Remove this question from the draft?")) return;
+        const payload = getWorkingPayload();
+        if (!payload) return;
         for (const sec of payload.sections || []) {
             sec.questions = (sec.questions || []).filter((q: any) => q.question_id !== qId);
         }
-        setActiveJob({ ...activeJob, extracted_payload: payload });
+        commitWorkingPayload(payload);
         const remaining = payload.sections?.flatMap((s: any) => s.questions || []) || [];
         if (remaining.length > 0) {
             setSelectedQuestionId(remaining[0].question_id);
@@ -2837,16 +3360,17 @@ export default function AdminAIQuestionImport() {
                                         e.preventDefault();
                                         setIsDraggingExcel(false);
                                         const file = e.dataTransfer.files?.[0];
-                                        if (file && (file.name.endsWith('.xlsx') || file.name.endsWith('.xls') || file.type.includes('spreadsheet') || file.type.includes('excel'))) {
+                                        const lower = (file?.name || '').toLowerCase();
+                                        if (file && (lower.endsWith('.xlsx') || lower.endsWith('.xls') || lower.endsWith('.csv') || file.type.includes('spreadsheet') || file.type.includes('excel') || file.type === 'text/csv')) {
                                             setExcelFile(file);
                                         } else {
-                                            showToast('Please drop a valid Excel (.xlsx) file.');
+                                            showToast('Please drop a valid Excel (.xlsx, .xls) or CSV (.csv) file.');
                                         }
                                     }}
                                     onClick={() => {
                                         const input = document.createElement('input');
                                         input.type = 'file';
-                                        input.accept = '.xlsx,.xls';
+                                        input.accept = '.xlsx,.xls,.csv';
                                         input.onchange = (e: any) => {
                                             const file = e.target.files?.[0];
                                             if (file) setExcelFile(file);
@@ -2857,9 +3381,9 @@ export default function AdminAIQuestionImport() {
                                     <div className="ai-dropzone-icon" style={{ color: '#16a34a', background: '#dcfce7' }}>
                                         <FileSpreadsheet size={32} />
                                     </div>
-                                    <div className="ai-dropzone-label">Drop Excel (.xlsx) File Here</div>
+                                    <div className="ai-dropzone-label">Drop Excel (.xlsx) or CSV (.csv) File Here</div>
                                     <div className="ai-dropzone-sub">
-                                        Upload master or specialized Excel sheet. Automatically parses MCQs, Case Scenarios, and Multi-part Descriptive problems with financial tables in both question and answer.
+                                        Upload master/sample Excel or CSV sheet (supports inline [TABLE]...[/TABLE] blocks). All questions open in Verification Workspace so Admin can inspect, edit, approve &amp; bulk publish.
                                     </div>
                                     {excelFile ? (
                                         <div className="ai-file-preview-badge" style={{ background: '#ecfdf5', borderColor: '#86efac', color: '#166534', marginTop: '0.75rem' }}>
@@ -2879,7 +3403,7 @@ export default function AdminAIQuestionImport() {
                                         </div>
                                     ) : (
                                         <span style={{ fontSize: '0.8rem', color: '#16a34a', fontWeight: 600, marginTop: '0.5rem' }}>
-                                            Click to browse or drag .xlsx file here
+                                            Click to browse or drag .xlsx / .csv file here
                                         </span>
                                     )}
                                 </div>
@@ -4373,22 +4897,49 @@ export default function AdminAIQuestionImport() {
                                                             rows={6}
                                                             value={currentQuestion.case_scenario_passage || ''}
                                                             onChange={(e) => updateQuestionField('case_scenario_passage', e.target.value)}
-                                                            placeholder="Complete original scenario paragraph extracted from the PDF. Preserves all relevant sentences, facts, names, dates, figures, and numerical data."
+                                                            placeholder="Complete original scenario paragraph. Supports inline [TABLE]...[/TABLE] or [TABLE-1] markers..."
                                                         />
-                                                        {/* Preserved Scenario Table / Figures */}
-                                                        {(currentQuestion.scenario_table_data || currentQuestion.structured_table || currentQuestion.table_data) && (
-                                                            <div style={{ marginTop: '0.65rem' }}>
-                                                                <AccountingTableEditor
-                                                                    table={currentQuestion.scenario_table_data || currentQuestion.structured_table || currentQuestion.table_data}
-                                                                    onChange={(t) => {
-                                                                        updateQuestionField('scenario_table_data', t);
-                                                                        updateQuestionField('structured_table', t);
-                                                                        updateQuestionField('table_data', t);
-                                                                    }}
-                                                                    label="Scenario Tables & Numerical Figures"
-                                                                />
-                                                            </div>
-                                                        )}
+                                                        <BracketTableConvertBanner
+                                                            text={currentQuestion.case_scenario_passage || ''}
+                                                            onConvert={() => {
+                                                                const res = parseBracketTablesFromText(
+                                                                    currentQuestion.case_scenario_passage || '',
+                                                                    currentQuestion.scenario_table_data || currentQuestion.structured_table || currentQuestion.table_data
+                                                                );
+                                                                if (res.error) { showToast(res.error); return; }
+                                                                if (res.addedCount > 0) {
+                                                                    updateQuestionMultipleFields({
+                                                                        case_scenario_passage: res.cleanText,
+                                                                        scenario_table_data: res.tables,
+                                                                        structured_table: res.tables,
+                                                                        table_data: res.tables,
+                                                                    });
+                                                                    showToast(`✓ Converted ${res.addedCount} [TABLE] block(s) into Scenario Tables`);
+                                                                }
+                                                            }}
+                                                        />
+                                                        <InlineTablePreview
+                                                            text={currentQuestion.case_scenario_passage || ''}
+                                                            tableData={currentQuestion.scenario_table_data || currentQuestion.structured_table || currentQuestion.table_data}
+                                                            title="Case Scenario Passage Preview (Student View)"
+                                                            accent="#7c3aed"
+                                                        />
+                                                        {/* Preserved Scenario Tables / Numerical Figures */}
+                                                        <div style={{ marginTop: '0.65rem' }}>
+                                                            <AccountingTableEditor
+                                                                table={currentQuestion.scenario_table_data || currentQuestion.structured_table || currentQuestion.table_data}
+                                                                textValue={currentQuestion.case_scenario_passage || ''}
+                                                                onChange={(t, nextText) => {
+                                                                    updateQuestionMultipleFields({
+                                                                        scenario_table_data: t,
+                                                                        structured_table: t,
+                                                                        table_data: t,
+                                                                        ...(nextText !== undefined ? { case_scenario_passage: nextText } : {}),
+                                                                    });
+                                                                }}
+                                                                label="Scenario Tables & Numerical Figures"
+                                                            />
+                                                        </div>
                                                     </>
                                                 ) : (
                                                     <div
@@ -4542,7 +5093,7 @@ export default function AdminAIQuestionImport() {
 
                                                 {/* Parent Problem Background & Financial Ledger / Table (Collapsible in Single View) */}
                                                 {subQuestionViewMode === 'SINGLE' && ((currentQuestion.case_scenario_passage && currentQuestion.case_scenario_passage.trim()) || 
-                                                  (currentQuestion.structured_table || currentQuestion.table_data) || 
+                                                  hasValidTables(currentQuestion.structured_table || currentQuestion.table_data) || 
                                                   (currentQuestion.question_text && currentQuestion.question_text.trim() && currentQuestion.question_text.trim() !== currentSubQuestion?.question_text?.trim())) && (
                                                     <div style={{
                                                         marginBottom: '0.85rem',
@@ -4589,6 +5140,31 @@ export default function AdminAIQuestionImport() {
                                                                             onChange={(e) => updateQuestionField('case_scenario_passage', e.target.value)}
                                                                             style={{ width: '100%', fontSize: '0.84rem' }}
                                                                         />
+                                                                        <BracketTableConvertBanner
+                                                                            text={currentQuestion.case_scenario_passage || ''}
+                                                                            onConvert={() => {
+                                                                                const res = parseBracketTablesFromText(
+                                                                                    currentQuestion.case_scenario_passage || '',
+                                                                                    currentQuestion.scenario_table_data || currentQuestion.structured_table || currentQuestion.table_data
+                                                                                );
+                                                                                if (res.error) { showToast(res.error); return; }
+                                                                                if (res.addedCount > 0) {
+                                                                                    updateQuestionMultipleFields({
+                                                                                        case_scenario_passage: res.cleanText,
+                                                                                        scenario_table_data: res.tables,
+                                                                                        structured_table: res.tables,
+                                                                                        table_data: res.tables,
+                                                                                    });
+                                                                                    showToast(`✓ Converted ${res.addedCount} [TABLE] block(s) into Scenario Tables`);
+                                                                                }
+                                                                            }}
+                                                                        />
+                                                                        <InlineTablePreview
+                                                                            text={currentQuestion.case_scenario_passage || ''}
+                                                                            tableData={currentQuestion.scenario_table_data || currentQuestion.structured_table || currentQuestion.table_data}
+                                                                            title="Scenario Context Preview"
+                                                                            accent="#4f46e5"
+                                                                        />
                                                                     </div>
                                                                 )}
                                                                 {!currentQuestion.case_scenario_passage?.trim() && currentQuestion.question_text?.trim() && currentQuestion.question_text.trim() !== currentSubQuestion?.question_text?.trim() && (
@@ -4601,15 +5177,46 @@ export default function AdminAIQuestionImport() {
                                                                             onChange={(e) => updateQuestionField('question_text', e.target.value)}
                                                                             style={{ width: '100%', fontSize: '0.84rem' }}
                                                                         />
+                                                                        <BracketTableConvertBanner
+                                                                            text={currentQuestion.question_text || ''}
+                                                                            onConvert={() => {
+                                                                                const res = parseBracketTablesFromText(
+                                                                                    currentQuestion.question_text || '',
+                                                                                    currentQuestion.structured_table || currentQuestion.table_data
+                                                                                );
+                                                                                if (res.error) { showToast(res.error); return; }
+                                                                                if (res.addedCount > 0) {
+                                                                                    updateQuestionMultipleFields({
+                                                                                        question_text: res.cleanText,
+                                                                                        structured_table: res.tables,
+                                                                                        table_data: res.tables,
+                                                                                    });
+                                                                                    showToast(`✓ Converted ${res.addedCount} [TABLE] block(s) into Master Problem Tables`);
+                                                                                }
+                                                                            }}
+                                                                        />
+                                                                        <InlineTablePreview
+                                                                            text={currentQuestion.question_text || ''}
+                                                                            tableData={currentQuestion.structured_table || currentQuestion.table_data}
+                                                                            title="Problem Statement Preview"
+                                                                            accent="#4f46e5"
+                                                                        />
                                                                     </div>
                                                                 )}
-                                                                {(currentQuestion.structured_table || currentQuestion.table_data) && (
+                                                                {hasValidTables(currentQuestion.structured_table || currentQuestion.table_data) && (
                                                                     <div style={{ marginTop: '0.5rem' }}>
                                                                         <AccountingTableEditor
                                                                             table={currentQuestion.structured_table || currentQuestion.table_data}
-                                                                            onChange={(t) => {
-                                                                                updateQuestionField('structured_table', t);
-                                                                                updateQuestionField('table_data', t);
+                                                                            textValue={currentQuestion.case_scenario_passage?.trim() ? currentQuestion.case_scenario_passage : (currentQuestion.question_text || '')}
+                                                                            onChange={(t, nextText) => {
+                                                                                const updates: Record<string, any> = { structured_table: t, table_data: t };
+                                                                                if (currentQuestion.case_scenario_passage?.trim()) {
+                                                                                    updates.scenario_table_data = t;
+                                                                                    if (nextText !== undefined) updates.case_scenario_passage = nextText;
+                                                                                } else if (nextText !== undefined) {
+                                                                                    updates.question_text = nextText;
+                                                                                }
+                                                                                updateQuestionMultipleFields(updates);
                                                                             }}
                                                                             label={`Question ${currentQuestion.question_number} Master Financial / Ledger Table`}
                                                                         />
@@ -4689,51 +5296,60 @@ export default function AdminAIQuestionImport() {
                                                                 <div style={{ display: 'flex', flexDirection: 'column', gap: '0.25rem' }}>
                                                                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                                                                         <label style={{ fontSize: '0.78rem', fontWeight: 600, color: '#475569' }}>
-                                                                            Sub-Question {sqIdentifier} Statement
+                                                                            Sub-Question {sqIdentifier} Statement (supports [TABLE-1], [TABLE]...[/TABLE])
                                                                         </label>
-                                                                        {!(sq.structured_table || sq.table_data) && (
-                                                                            <button
-                                                                                type="button"
-                                                                                className="ai-tool-btn"
-                                                                                style={{ fontSize: '0.7rem', padding: '0.1rem 0.4rem' }}
-                                                                                onClick={() => {
-                                                                                    const newTable = {
-                                                                                        title: `Table for Sub-Question ${sqIdentifier}`,
-                                                                                        columns: ['Particulars', 'Amount (₹)'],
-                                                                                        rows: [['', '']],
-                                                                                        notes: []
-                                                                                    };
-                                                                                    updateSubQuestionField(sqIdx, 'structured_table', newTable);
-                                                                                    updateSubQuestionField(sqIdx, 'table_data', newTable);
-                                                                                }}
-                                                                            >
-                                                                                <Plus size={11} />
-                                                                                <span>+ Insert Table In-line</span>
-                                                                            </button>
-                                                                        )}
+                                                                        <span style={{ fontSize: '0.72rem', color: '#64748b' }}>
+                                                                            {(sq.question_text || sq.sub_text || '').length} chars
+                                                                        </span>
                                                                     </div>
                                                                     <textarea
                                                                         className="ai-subq-textarea"
-                                                                        rows={3}
+                                                                        rows={hasValidTables(sq.structured_table || sq.table_data) ? 5 : 3}
                                                                         value={sq.question_text || sq.sub_text || ''}
                                                                         onChange={(e) => updateSubQuestionField(sqIdx, 'question_text', e.target.value)}
-                                                                        placeholder={`Enter actual sub-question statement for ${sqIdentifier} (do not repeat scenario text here)...`}
+                                                                        placeholder={`Enter sub-question statement for ${sqIdentifier}. Supports [TABLE]...[/TABLE] blocks...`}
+                                                                    />
+                                                                    <BracketTableConvertBanner
+                                                                        text={sq.question_text || sq.sub_text || ''}
+                                                                        onConvert={() => {
+                                                                            const res = parseBracketTablesFromText(
+                                                                                sq.question_text || sq.sub_text || '',
+                                                                                sq.structured_table || sq.table_data
+                                                                            );
+                                                                            if (res.error) { showToast(res.error); return; }
+                                                                            if (res.addedCount > 0) {
+                                                                                updateSubQuestionMultipleFields(sqIdx, {
+                                                                                    question_text: res.cleanText,
+                                                                                    structured_table: res.tables,
+                                                                                    table_data: res.tables,
+                                                                                });
+                                                                                showToast(`✓ Converted ${res.addedCount} [TABLE] block(s) for Sub-Question ${sqIdentifier}`);
+                                                                            }
+                                                                        }}
+                                                                    />
+                                                                    <InlineTablePreview
+                                                                        text={sq.question_text || sq.sub_text || ''}
+                                                                        tableData={sq.structured_table || sq.table_data}
+                                                                        title={`Sub-Question ${sqIdentifier} Preview (Student View)`}
+                                                                        accent="#4f46e5"
                                                                     />
                                                                 </div>
 
-                                                                {/* Sub-Question Accounting Table (In-line, directly downside sub-question statement) */}
-                                                                {(sq.structured_table || sq.table_data) && (
-                                                                    <div style={{ margin: '0.5rem 0' }}>
-                                                                        <AccountingTableEditor
-                                                                            table={sq.structured_table || sq.table_data}
-                                                                            onChange={(t) => {
-                                                                                updateSubQuestionField(sqIdx, 'structured_table', t);
-                                                                                updateSubQuestionField(sqIdx, 'table_data', t);
-                                                                            }}
-                                                                            label={`Sub-Question ${sqIdentifier} Financial / Ledger Table`}
-                                                                        />
-                                                                    </div>
-                                                                )}
+                                                                {/* Sub-Question Accounting Tables (In-line & multi-table editable) */}
+                                                                <div style={{ margin: '0.5rem 0' }}>
+                                                                    <AccountingTableEditor
+                                                                        table={sq.structured_table || sq.table_data}
+                                                                        textValue={sq.question_text || sq.sub_text || ''}
+                                                                        onChange={(t, nextText) => {
+                                                                            updateSubQuestionMultipleFields(sqIdx, {
+                                                                                structured_table: t,
+                                                                                table_data: t,
+                                                                                ...(nextText !== undefined ? { question_text: nextText } : {}),
+                                                                            });
+                                                                        }}
+                                                                        label={`Sub-Question ${sqIdentifier} Financial / Ledger Table`}
+                                                                    />
+                                                                </div>
 
                                                                 {/* Sub-Question MCQ Options (if MCQ) */}
                                                                 {isMcq && (
@@ -4830,16 +5446,57 @@ export default function AdminAIQuestionImport() {
                                                                     </div>
                                                                     <div style={{ display: 'flex', flexDirection: 'column', gap: '0.2rem' }}>
                                                                         <label style={{ fontSize: '0.72rem', fontWeight: 600, color: '#166534' }}>
-                                                                            {isMcq ? 'Official Option & Solution' : 'Suggested Answer Content'}
+                                                                            {isMcq ? 'Official Option & Solution' : 'Suggested Answer Content (supports [TABLE-1], [TABLE]...[/TABLE])'}
                                                                         </label>
                                                                         <textarea
                                                                             className="ai-subq-ans-textarea"
-                                                                            rows={isMcq ? 2 : 4}
+                                                                            rows={isMcq ? 2 : (hasValidTables(sq.matched_answer?.structured_table || sq.matched_answer?.answer_table_data) ? 6 : 4)}
                                                                             value={sq.matched_answer?.solution_text || sq.matched_answer?.answer_text || ''}
                                                                             onChange={(e) => updateSubQuestionAnswerField(sqIdx, 'solution_text', e.target.value)}
                                                                             placeholder={`Suggested official answer for Sub-Question ${sqIdentifier}...`}
                                                                         />
+                                                                        <BracketTableConvertBanner
+                                                                            text={sq.matched_answer?.solution_text || sq.matched_answer?.answer_text || ''}
+                                                                            onConvert={() => {
+                                                                                const curAnsText = sq.matched_answer?.solution_text || sq.matched_answer?.answer_text || '';
+                                                                                const res = parseBracketTablesFromText(
+                                                                                    curAnsText,
+                                                                                    sq.matched_answer?.structured_table || sq.matched_answer?.answer_table_data
+                                                                                );
+                                                                                if (res.error) { showToast(res.error); return; }
+                                                                                if (res.addedCount > 0) {
+                                                                                    updateSubQuestionAnswerMultipleFields(sqIdx, {
+                                                                                        solution_text: res.cleanText,
+                                                                                        structured_table: res.tables,
+                                                                                        answer_table_data: res.tables,
+                                                                                    });
+                                                                                    showToast(`✓ Converted ${res.addedCount} [TABLE] block(s) in Answer ${sqIdentifier}`);
+                                                                                }
+                                                                            }}
+                                                                        />
+                                                                        <InlineTablePreview
+                                                                            text={sq.matched_answer?.solution_text || sq.matched_answer?.answer_text || ''}
+                                                                            tableData={sq.matched_answer?.structured_table || sq.matched_answer?.answer_table_data}
+                                                                            title={`Suggested Answer ${sqIdentifier} Preview (Student View)`}
+                                                                            accent="#15803d"
+                                                                        />
                                                                     </div>
+                                                                    {!isMcq && (
+                                                                        <div style={{ marginTop: '0.4rem' }}>
+                                                                            <AccountingTableEditor
+                                                                                table={sq.matched_answer?.structured_table || sq.matched_answer?.answer_table_data}
+                                                                                textValue={sq.matched_answer?.solution_text || sq.matched_answer?.answer_text || ''}
+                                                                                onChange={(t, nextText) => {
+                                                                                    updateSubQuestionAnswerMultipleFields(sqIdx, {
+                                                                                        structured_table: t,
+                                                                                        answer_table_data: t,
+                                                                                        ...(nextText !== undefined ? { solution_text: nextText } : {}),
+                                                                                    });
+                                                                                }}
+                                                                                label={`Sub-Question ${sqIdentifier} Solution Tables`}
+                                                                            />
+                                                                        </div>
+                                                                    )}
                                                                     {!isMcq && (
                                                                         <div style={{ display: 'flex', flexDirection: 'column', gap: '0.2rem' }}>
                                                                             <label style={{ fontSize: '0.72rem', fontWeight: 600, color: '#166534' }}>Working Notes & Step Calculations</label>
@@ -4970,98 +5627,115 @@ export default function AdminAIQuestionImport() {
                                                     </button>
                                                 </div>
 
-                                                {/* Main Question Stem / Opening Statement */}
-                                                <div className="ai-form-group">
-                                                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                                                        <label className="ai-form-label" style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', color: '#1e293b' }}>
-                                                            <FileText size={14} color="#4f46e5" />
-                                                            <span>
-                                                                {(currentQuestion.structured_table || currentQuestion.table_data)
-                                                                    ? 'Question Stem / Introductory Statement (Above Table)'
-                                                                    : 'Question Text'}
-                                                            </span>
-                                                        </label>
-                                                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                                                            <button
-                                                                type="button"
-                                                                className="ai-tool-btn"
-                                                                style={{ fontSize: '0.725rem', padding: '0.15rem 0.45rem' }}
-                                                                onClick={handleAddSubQuestion}
-                                                                title="Add sub-questions (e.g. 1(a), 1(b)) under this question"
-                                                            >
-                                                                <Plus size={11} />
-                                                                <span>Add Sub-Question</span>
-                                                            </button>
-                                                            {!(currentQuestion.structured_table || currentQuestion.table_data) && (
-                                                                <button
-                                                                    type="button"
-                                                                    className="ai-tool-btn primary"
-                                                                    style={{ fontSize: '0.725rem', padding: '0.15rem 0.45rem' }}
-                                                                    onClick={() => {
-                                                                        const newTable = {
-                                                                            headers: ['Particulars', '(₹ in lakh)'],
-                                                                            rows: [['', '']]
-                                                                        };
-                                                                        updateQuestionField('structured_table', newTable);
-                                                                        updateQuestionField('table_data', newTable);
+                                                {/* Main Question Stem / Unified Question Statement */}
+                                                {(() => {
+                                                    const hasQTables = hasValidTables(currentQuestion.structured_table || currentQuestion.table_data);
+                                                    const previewText = isInlineMode
+                                                        ? stemText
+                                                        : `${stemText}${postText ? `\n\n${postText}` : ''}`;
+                                                    return (
+                                                        <>
+                                                            <div className="ai-form-group">
+                                                                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                                                                    <label className="ai-form-label" style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', color: '#1e293b' }}>
+                                                                        <FileText size={14} color="#4f46e5" />
+                                                                        <span>
+                                                                            {hasQTables && !isInlineMode
+                                                                                ? 'Question Stem / Introductory Statement (Above Table)'
+                                                                                : 'Question Text (supports [TABLE-1], [TABLE-2] & [TABLE]...[/TABLE])'}
+                                                                        </span>
+                                                                    </label>
+                                                                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                                                                        <button
+                                                                            type="button"
+                                                                            className="ai-tool-btn"
+                                                                            style={{ fontSize: '0.725rem', padding: '0.15rem 0.45rem' }}
+                                                                            onClick={handleAddSubQuestion}
+                                                                            title="Add sub-questions (e.g. 1(a), 1(b)) under this question"
+                                                                        >
+                                                                            <Plus size={11} />
+                                                                            <span>Add Sub-Question</span>
+                                                                        </button>
+                                                                        <span style={{ fontSize: '0.725rem', color: '#64748b' }}>
+                                                                            {(stemText || '').length} characters
+                                                                        </span>
+                                                                    </div>
+                                                                </div>
+                                                                <textarea
+                                                                    rows={hasQTables ? (isInlineMode ? 6 : 3) : 5}
+                                                                    value={stemText}
+                                                                    onChange={(e) => handleStemChange(e.target.value)}
+                                                                    placeholder="Enter question text. Paste [TABLE]...\n[/TABLE] or place [TABLE-1], [TABLE-2] inline where tables should render..."
+                                                                    style={{ width: '100%', padding: '0.6rem', borderRadius: '8px', border: '1px solid #cbd5e1', fontSize: '0.9rem', lineHeight: '1.4', outline: 'none' }}
+                                                                />
+                                                                <BracketTableConvertBanner
+                                                                    text={stemText}
+                                                                    onConvert={() => {
+                                                                        const res = parseBracketTablesFromText(
+                                                                            stemText,
+                                                                            currentQuestion.structured_table || currentQuestion.table_data
+                                                                        );
+                                                                        if (res.error) { showToast(res.error); return; }
+                                                                        if (res.addedCount > 0) {
+                                                                            updateQuestionMultipleFields({
+                                                                                question_text: res.cleanText,
+                                                                                structured_table: res.tables,
+                                                                                table_data: res.tables,
+                                                                            });
+                                                                            showToast(`✓ Converted ${res.addedCount} [TABLE] block(s) into Question Tables`);
+                                                                        }
                                                                     }}
-                                                                    title="Add an accounting table directly below the question statement"
-                                                                >
-                                                                    <Plus size={11} />
-                                                                    <span>+ Insert Table In-line</span>
-                                                                </button>
-                                                            )}
-                                                            <span style={{ fontSize: '0.725rem', color: '#64748b' }}>
-                                                                {(stemText || '').length} characters
-                                                            </span>
-                                                        </div>
-                                                    </div>
-                                                    <textarea
-                                                        rows={(currentQuestion.structured_table || currentQuestion.table_data) ? 3 : 5}
-                                                        value={stemText}
-                                                        onChange={(e) => handleStemChange(e.target.value)}
-                                                        placeholder="Enter question statement or introductory problem text..."
-                                                        style={{ width: '100%', padding: '0.6rem', borderRadius: '8px', border: '1px solid #cbd5e1', fontSize: '0.9rem', lineHeight: '1.4', outline: 'none' }}
-                                                    />
-                                                </div>
-
-                                                {/* Financial / Accounting Table (RENDERED IN-LINE, DIRECTLY DOWNSIDE THE STEM!) */}
-                                                {(currentQuestion.structured_table || currentQuestion.table_data) && (
-                                                    <div style={{ margin: '0.65rem 0' }}>
-                                                        <AccountingTableEditor
-                                                            table={currentQuestion.structured_table || currentQuestion.table_data}
-                                                            onChange={(t) => {
-                                                                updateQuestionField('structured_table', t);
-                                                                updateQuestionField('table_data', t);
-                                                            }}
-                                                            label="Question Financial / Accounting Table"
-                                                        />
-                                                    </div>
-                                                )}
-
-                                                {/* Requirements & Additional Instructions (Following Table) */}
-                                                {(currentQuestion.structured_table || currentQuestion.table_data) && (
-                                                    <div className="ai-form-group" style={{ marginTop: '0.65rem' }}>
-                                                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                                                            <label className="ai-form-label" style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', color: '#0f766e' }}>
-                                                                <ListChecks size={14} color="#0f766e" />
-                                                                <span>Requirements & Calculations (Following Table)</span>
-                                                            </label>
-                                                            <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
-                                                                <span style={{ fontSize: '0.725rem', color: '#64748b' }}>
-                                                                    {(postText || '').length} characters
-                                                                </span>
+                                                                />
+                                                                <InlineTablePreview
+                                                                    text={previewText}
+                                                                    tableData={currentQuestion.structured_table || currentQuestion.table_data}
+                                                                    title="Question Formatted Preview (Student View)"
+                                                                    accent="#4f46e5"
+                                                                />
                                                             </div>
-                                                        </div>
-                                                        <textarea
-                                                            rows={3}
-                                                            value={postText}
-                                                            onChange={(e) => handlePostChange(e.target.value)}
-                                                            placeholder="Discounted rates, additional instructions, or specific questions to ascertain/calculate..."
-                                                            style={{ width: '100%', padding: '0.6rem', borderRadius: '8px', border: '1px solid #99f6e4', background: '#f0fdfa', fontSize: '0.9rem', lineHeight: '1.4', outline: 'none' }}
-                                                        />
-                                                    </div>
-                                                )}
+
+                                                            {/* Financial / Accounting Tables (Supports 1 or multiple inline tables) */}
+                                                            <div style={{ margin: '0.65rem 0' }}>
+                                                                <AccountingTableEditor
+                                                                    table={currentQuestion.structured_table || currentQuestion.table_data}
+                                                                    textValue={stemText}
+                                                                    onChange={(t, nextText) => {
+                                                                        updateQuestionMultipleFields({
+                                                                            structured_table: t,
+                                                                            table_data: t,
+                                                                            ...(nextText !== undefined ? { question_text: nextText } : {}),
+                                                                        });
+                                                                    }}
+                                                                    label="Question Financial / Accounting Tables"
+                                                                />
+                                                            </div>
+
+                                                            {/* Requirements & Additional Instructions (Legacy Split Mode) */}
+                                                            {!isInlineMode && hasQTables && (
+                                                                <div className="ai-form-group" style={{ marginTop: '0.65rem' }}>
+                                                                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                                                                        <label className="ai-form-label" style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', color: '#0f766e' }}>
+                                                                            <ListChecks size={14} color="#0f766e" />
+                                                                            <span>Requirements & Calculations (Following Table)</span>
+                                                                        </label>
+                                                                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+                                                                            <span style={{ fontSize: '0.725rem', color: '#64748b' }}>
+                                                                                {(postText || '').length} characters
+                                                                            </span>
+                                                                        </div>
+                                                                    </div>
+                                                                    <textarea
+                                                                        rows={3}
+                                                                        value={postText}
+                                                                        onChange={(e) => handlePostChange(e.target.value)}
+                                                                        placeholder="Discounted rates, additional instructions, or specific questions to ascertain/calculate..."
+                                                                        style={{ width: '100%', padding: '0.6rem', borderRadius: '8px', border: '1px solid #99f6e4', background: '#f0fdfa', fontSize: '0.9rem', lineHeight: '1.4', outline: 'none' }}
+                                                                    />
+                                                                </div>
+                                                            )}
+                                                        </>
+                                                    );
+                                                })()}
 
                                                 {/* MCQ Options Suite */}
                                                 {currentQuestion.question_type === 'MCQ' && (
@@ -5177,11 +5851,11 @@ export default function AdminAIQuestionImport() {
                                                         </div>
                                                         <div style={{ display: 'flex', flexDirection: 'column', gap: '0.25rem', marginTop: '0.4rem' }}>
                                                             <label style={{ fontSize: '0.75rem', fontWeight: 600, color: '#166534' }}>
-                                                                Suggested Answer Content / Solution
+                                                                Suggested Answer Content / Solution (supports [TABLE-1], [TABLE]...[/TABLE])
                                                             </label>
                                                             <textarea
                                                                 className="ai-subq-ans-textarea"
-                                                                rows={6}
+                                                                rows={hasValidTables(currentQuestion.matched_answer?.structured_table || currentQuestion.matched_answer?.answer_table_data) ? 8 : 6}
                                                                 value={currentQuestion.matched_answer?.solution_text || currentQuestion.matched_answer?.answer_text || ''}
                                                                 onChange={(e) => {
                                                                     const ma = {
@@ -5190,9 +5864,36 @@ export default function AdminAIQuestionImport() {
                                                                         answer_text: e.target.value
                                                                     };
                                                                     updateQuestionField('matched_answer', ma);
-                                                                    updateQuestionField('official_answer', ma);
                                                                 }}
                                                                 placeholder={`Official suggested solution for Question ${currentQuestion.question_number}...`}
+                                                            />
+                                                            <BracketTableConvertBanner
+                                                                text={currentQuestion.matched_answer?.solution_text || currentQuestion.matched_answer?.answer_text || ''}
+                                                                onConvert={() => {
+                                                                    const curText = currentQuestion.matched_answer?.solution_text || currentQuestion.matched_answer?.answer_text || '';
+                                                                    const res = parseBracketTablesFromText(
+                                                                        curText,
+                                                                        currentQuestion.matched_answer?.structured_table || currentQuestion.matched_answer?.answer_table_data
+                                                                    );
+                                                                    if (res.error) { showToast(res.error); return; }
+                                                                    if (res.addedCount > 0) {
+                                                                        const ma = {
+                                                                            ...(currentQuestion.matched_answer || {}),
+                                                                            solution_text: res.cleanText,
+                                                                            answer_text: res.cleanText,
+                                                                            structured_table: res.tables,
+                                                                            answer_table_data: res.tables
+                                                                        };
+                                                                        updateQuestionField('matched_answer', ma);
+                                                                        showToast(`✓ Converted ${res.addedCount} [TABLE] block(s) in Solution`);
+                                                                    }
+                                                                }}
+                                                            />
+                                                            <InlineTablePreview
+                                                                text={currentQuestion.matched_answer?.solution_text || currentQuestion.matched_answer?.answer_text || ''}
+                                                                tableData={currentQuestion.matched_answer?.structured_table || currentQuestion.matched_answer?.answer_table_data}
+                                                                title={`Question ${currentQuestion.question_number} Solution Preview (Student View)`}
+                                                                accent="#15803d"
                                                             />
                                                         </div>
                                                         <div style={{ display: 'flex', flexDirection: 'column', gap: '0.25rem', marginTop: '0.5rem' }}>
@@ -5209,28 +5910,27 @@ export default function AdminAIQuestionImport() {
                                                                         working_notes: e.target.value
                                                                     };
                                                                     updateQuestionField('matched_answer', ma);
-                                                                    updateQuestionField('official_answer', ma);
                                                                 }}
                                                                 placeholder="Working notes, journal entries, reference formulas, or schedules..."
                                                             />
                                                         </div>
-                                                        {(currentQuestion.matched_answer?.structured_table || currentQuestion.matched_answer?.answer_table_data) && (
-                                                            <div style={{ marginTop: '0.65rem' }}>
-                                                                <AccountingTableEditor
-                                                                    table={currentQuestion.matched_answer?.structured_table || currentQuestion.matched_answer?.answer_table_data}
-                                                                    onChange={(t) => {
-                                                                        const ma = {
-                                                                            ...(currentQuestion.matched_answer || {}),
-                                                                            structured_table: t,
-                                                                            answer_table_data: t
-                                                                        };
-                                                                        updateQuestionField('matched_answer', ma);
-                                                                        updateQuestionField('official_answer', ma);
-                                                                    }}
-                                                                    label={`Question ${currentQuestion.question_number} Solution Accounting Table`}
-                                                                />
-                                                            </div>
-                                                        )}
+                                                        <div style={{ marginTop: '0.65rem' }}>
+                                                            <AccountingTableEditor
+                                                                table={currentQuestion.matched_answer?.structured_table || currentQuestion.matched_answer?.answer_table_data}
+                                                                textValue={currentQuestion.matched_answer?.solution_text || currentQuestion.matched_answer?.answer_text || ''}
+                                                                onChange={(t, nextText) => {
+                                                                    const curText = currentQuestion.matched_answer?.solution_text || currentQuestion.matched_answer?.answer_text || '';
+                                                                    const ma = {
+                                                                        ...(currentQuestion.matched_answer || {}),
+                                                                        structured_table: t,
+                                                                        answer_table_data: t,
+                                                                        ...(nextText !== undefined ? { solution_text: nextText, answer_text: nextText } : { solution_text: curText, answer_text: curText })
+                                                                    };
+                                                                    updateQuestionField('matched_answer', ma);
+                                                                }}
+                                                                label={`Question ${currentQuestion.question_number} Solution Accounting Tables`}
+                                                            />
+                                                        </div>
                                                     </div>
                                                 )}
                                             </>
@@ -5365,24 +6065,66 @@ export default function AdminAIQuestionImport() {
                                                             }}
                                                             style={{ width: '100%', padding: '0.6rem', borderRadius: '8px', border: '1px solid #cbd5e1', fontSize: '0.85rem', lineHeight: '1.45', outline: 'none' }}
                                                         />
+                                                        <BracketTableConvertBanner
+                                                            text={activeAns.solution_text || activeAns.answer_text || ''}
+                                                            onConvert={() => {
+                                                                const curText = activeAns.solution_text || activeAns.answer_text || '';
+                                                                const res = parseBracketTablesFromText(
+                                                                    curText,
+                                                                    activeAns.structured_table || activeAns.answer_table_data
+                                                                );
+                                                                if (res.error) { showToast(res.error); return; }
+                                                                if (res.addedCount > 0) {
+                                                                    if (isSingleSub) {
+                                                                        updateSubQuestionAnswerMultipleFields(activeSubQuestionIdx, {
+                                                                            solution_text: res.cleanText,
+                                                                            structured_table: res.tables,
+                                                                            answer_table_data: res.tables,
+                                                                        });
+                                                                    } else {
+                                                                        const ma = {
+                                                                            ...currentQuestion.matched_answer,
+                                                                            solution_text: res.cleanText,
+                                                                            answer_text: res.cleanText,
+                                                                            structured_table: res.tables,
+                                                                            answer_table_data: res.tables,
+                                                                        };
+                                                                        updateQuestionField('matched_answer', ma);
+                                                                    }
+                                                                    showToast(`✓ Converted ${res.addedCount} [TABLE] block(s) into Solution Tables`);
+                                                                }
+                                                            }}
+                                                        />
+                                                        <InlineTablePreview
+                                                            text={activeAns.solution_text || activeAns.answer_text || ''}
+                                                            tableData={activeAns.structured_table || activeAns.answer_table_data}
+                                                            title={isSingleSub ? `Sub-Question ${currentSubIdentifier} Solution Preview` : 'Official Solution Preview (Student View)'}
+                                                            accent="#10b981"
+                                                        />
                                                     </div>
 
-                                                    {/* Official Solution Financial / Ledger Table */}
+                                                    {/* Official Solution Financial / Ledger Tables */}
                                                     <AccountingTableEditor
                                                         table={activeAns.structured_table || activeAns.answer_table_data}
-                                                        onChange={(t) => {
+                                                        textValue={activeAns.solution_text || activeAns.answer_text || ''}
+                                                        onChange={(t, nextText) => {
                                                             if (isSingleSub) {
-                                                                updateSubQuestionAnswerField(activeSubQuestionIdx, 'structured_table', t);
+                                                                updateSubQuestionAnswerMultipleFields(activeSubQuestionIdx, {
+                                                                    structured_table: t,
+                                                                    answer_table_data: t,
+                                                                    ...(nextText !== undefined ? { solution_text: nextText } : {}),
+                                                                });
                                                             } else {
                                                                 const ma = {
                                                                     ...currentQuestion.matched_answer,
                                                                     structured_table: t,
-                                                                    answer_table_data: t
+                                                                    answer_table_data: t,
+                                                                    ...(nextText !== undefined ? { solution_text: nextText, answer_text: nextText } : {}),
                                                                 };
                                                                 updateQuestionField('matched_answer', ma);
                                                             }
                                                         }}
-                                                        label={isSingleSub ? `Sub-Question ${currentSubIdentifier} Solution Table` : "Official Solution Accounting Table"}
+                                                        label={isSingleSub ? `Sub-Question ${currentSubIdentifier} Solution Tables` : "Official Solution Accounting Tables"}
                                                     />
 
                                                     {/* Sub-Question Solutions Breakdown in Panel 3 (Shown only in COMBINED view) */}
@@ -5437,15 +6179,45 @@ export default function AdminAIQuestionImport() {
                                                                             placeholder={`Solution for Part ${sqId}...`}
                                                                             style={{ width: '100%', padding: '0.5rem', borderRadius: '6px', border: '1px solid #cbd5e1', fontSize: '0.82rem', lineHeight: '1.4', outline: 'none' }}
                                                                         />
-                                                                        {(sqAns.structured_table || sqAns.answer_table_data) && (
-                                                                            <div style={{ marginTop: '0.5rem' }}>
-                                                                                <AccountingTableEditor
-                                                                                    table={sqAns.structured_table || sqAns.answer_table_data}
-                                                                                    onChange={(t) => updateSubQuestionAnswerField(sqIdx, 'answer_table_data', t)}
-                                                                                    label={`Part ${sqId} Accounting Table`}
-                                                                                />
-                                                                            </div>
-                                                                        )}
+                                                                        <BracketTableConvertBanner
+                                                                            text={sqAns.solution_text || sqAns.answer_text || ''}
+                                                                            onConvert={() => {
+                                                                                const curText = sqAns.solution_text || sqAns.answer_text || '';
+                                                                                const res = parseBracketTablesFromText(
+                                                                                    curText,
+                                                                                    sqAns.structured_table || sqAns.answer_table_data
+                                                                                );
+                                                                                if (res.error) { showToast(res.error); return; }
+                                                                                if (res.addedCount > 0) {
+                                                                                    updateSubQuestionAnswerMultipleFields(sqIdx, {
+                                                                                        solution_text: res.cleanText,
+                                                                                        structured_table: res.tables,
+                                                                                        answer_table_data: res.tables,
+                                                                                    });
+                                                                                    showToast(`✓ Converted ${res.addedCount} [TABLE] block(s) in Part ${sqId}`);
+                                                                                }
+                                                                            }}
+                                                                        />
+                                                                        <InlineTablePreview
+                                                                            text={sqAns.solution_text || sqAns.answer_text || ''}
+                                                                            tableData={sqAns.structured_table || sqAns.answer_table_data}
+                                                                            title={`Part ${sqId} Solution Preview`}
+                                                                            accent="#15803d"
+                                                                        />
+                                                                        <div style={{ marginTop: '0.5rem' }}>
+                                                                            <AccountingTableEditor
+                                                                                table={sqAns.structured_table || sqAns.answer_table_data}
+                                                                                textValue={sqAns.solution_text || sqAns.answer_text || ''}
+                                                                                onChange={(t, nextText) => {
+                                                                                    updateSubQuestionAnswerMultipleFields(sqIdx, {
+                                                                                        structured_table: t,
+                                                                                        answer_table_data: t,
+                                                                                        ...(nextText !== undefined ? { solution_text: nextText } : {}),
+                                                                                    });
+                                                                                }}
+                                                                                label={`Part ${sqId} Accounting Tables`}
+                                                                            />
+                                                                        </div>
                                                                     </div>
                                                                 );
                                                             })}

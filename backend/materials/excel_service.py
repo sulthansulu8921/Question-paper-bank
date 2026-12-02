@@ -1,4 +1,5 @@
 import io
+import csv
 import re
 import json
 import uuid
@@ -77,13 +78,20 @@ def split_text_and_tables(cell: str, row_num: int = 0, col_name: str = "Table") 
         })
         return f"[TABLE-{idx}]"
 
-    text = re.sub(r"\[TABLE\](.*?)\[/TABLE\]", repl, cell_str, flags=re.S)
+    text = re.sub(r"\[TABLE\](.*?)\[/TABLE\]", repl, cell_str, flags=re.S | re.I)
     return text.strip(), tables, error_dict
+
+
+def pack_tables(tables_list: Optional[List[Dict[str, Any]]]) -> Optional[List[Dict[str, Any]]]:
+    """Preserves all parsed tables as a list when non-empty, or None."""
+    if not tables_list:
+        return None
+    return list(tables_list)
 
 
 def reconstruct_text_with_tables(text: str, table_data: Any) -> str:
     """
-    Replaces [TABLE-1], [TABLE_1], etc. back with inline [TABLE]...[/TABLE]
+    Replaces [TABLE-1], [TABLE_1], [TABLE], etc. back with inline [TABLE]...[/TABLE]
     blocks so Excel export is completely lossless for round-trip editing.
     """
     if not text:
@@ -94,33 +102,44 @@ def reconstruct_text_with_tables(text: str, table_data: Any) -> str:
     tables = []
     if isinstance(table_data, str):
         try:
-            tables = json.loads(table_data)
+            parsed = json.loads(table_data)
+            if isinstance(parsed, list):
+                tables = parsed
+            elif isinstance(parsed, dict) and parsed.get("headers"):
+                tables = [parsed]
         except Exception:
             tables = []
     elif isinstance(table_data, list):
         tables = table_data
+    elif isinstance(table_data, dict) and table_data.get("headers"):
+        tables = [table_data]
 
     if not tables:
         return text
 
+    seq_idx = 0
+
     def repl(m):
+        nonlocal seq_idx
         raw_token = m.group(0)
         num_match = re.search(r'\d+', raw_token)
-        if not num_match:
-            return raw_token
-        idx = int(num_match.group(0)) - 1
+        if num_match:
+            idx = int(num_match.group(0)) - 1
+        else:
+            idx = seq_idx
+            seq_idx += 1
         if 0 <= idx < len(tables):
             t = tables[idx]
             headers = t.get("headers", [])
             rows = t.get("rows", [])
-            block_lines = ["\n[TABLE]", " | ".join(headers)]
+            block_lines = ["\n[TABLE]", " | ".join(str(h) for h in headers)]
             for r in rows:
-                block_lines.append(" | ".join(r))
+                block_lines.append(" | ".join(str(c) for c in r))
             block_lines.append("[/TABLE]\n")
             return "\n".join(block_lines)
         return raw_token
 
-    return re.sub(r"\[TABLE[_-]\d+\]", repl, text, flags=re.I).strip()
+    return re.sub(r"\[TABLE(?:[_-]\d+)?\]", repl, text, flags=re.I).strip()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -336,23 +355,24 @@ def generate_qbank_template(template_type: str = 'all') -> Tuple[io.BytesIO, str
                 ("Descriptive Sub-parts", "Rows with same Group ID (e.g. Q3) without context represent sub-parts (e.g. 3(a), 3(b)).")
             ]),
             (14, "3. In-Cell Tables ([TABLE]...[/TABLE])", [
-                ("Table Syntax", "Place tables inline wrapped between [TABLE] and [/TABLE]."),
+                ("Table Syntax", "Place one or MULTIPLE tables inline wrapped between [TABLE] and [/TABLE] in Context, Question Text, or Answer / Solution."),
                 ("Row & Column Delimiter", "First line inside block = header row. New lines = data rows. Columns separated by '|'."),
                 ("Shape Validation", "Every data row must have the same number of columns as the header row."),
-                ("Example", "[TABLE]\nParticulars | Amount (₹)\nSalaries | 12,00,000\nRent | 1,50,000\n[/TABLE]")
+                ("Example", "[TABLE]\nParticulars | Amount (₹)\nDeferred Tax Assets (Dr.) | 1,20,000\nDeferred Tax Liabilities (Cr.) | 2,10,000\n[/TABLE]")
             ]),
             (20, "4. MCQ Answers & Blank Keys", [
                 ("Correct Option", "Enter A, B, C, or D. If ICAI gave no correct option (e.g. Q4 Jan 2025), leave it blank."),
                 ("Options A-D", "Fill at least Option A and Option B for MCQ rows.")
             ]),
-            (25, "5. Deduplication & Safety", [
-                ("Dedupe Key", "Level + Paper + Source + Year + Q No. (+ Group ID for sub-parts)."),
-                ("Re-importing", "Re-importing the same sheet safely skips existing questions with zero duplicates and zero data loss.")
+            (25, "5. Verification & Sample Model Notice", [
+                ("Sample Model Only", "The rows in 'Questions' are a SAMPLE MODEL ONLY showing Case Scenarios, MCQs, and Descriptive Problems with [TABLE] blocks."),
+                ("Verification Before Publish", "Uploaded Excel/CSV files load into the Admin Approval & Verification Workspace first so you can inspect, edit tables, and publish."),
+                ("Dedupe Key", "Level + Paper + Source + Year + Q No. (+ Group ID for sub-parts).")
             ])
         ]
 
     ws_inst.cell(row=1, column=1, value=inst_title).font = title_font
-    ws_inst.cell(row=2, column=1, value="Fill the 'Questions' sheet following the specification below:").font = val_font
+    ws_inst.cell(row=2, column=1, value="Fill the 'Questions' sheet following the sample model below (Sample Model Only — replace with your questions):").font = val_font
     ws_inst.row_dimensions[1].height = 26
     ws_inst.row_dimensions[2].height = 20
 
@@ -397,14 +417,18 @@ def generate_qbank_template(template_type: str = 'all') -> Tuple[io.BytesIO, str
         ws_q.column_dimensions[col_letter].width = max(width, 12)
     ws_q.freeze_panes = 'A2'
 
-    # Sample rows from Spec (Real CA Inter Advanced Accounting, Jan 2025)
+    # Sample rows from Spec (Sample Model Only — Case Scenario with [TABLE], Multi-Table Descriptive, Standalone MCQ)
     cs_passage = (
-        "PQR Ltd. is a diversified manufacturing entity in India. During the financial year 2024-25, "
-        "the company engaged in several significant commercial transactions:\n"
-        "1. On 1st July 2024, PQR Ltd. purchased an intellectual property patent for ₹ 60,00,000 having an estimated life of 10 years.\n"
-        "2. Incurred research phase costs of ₹ 10,00,000 and development phase costs of ₹ 18,00,000 compliant with AS 26 capitalization requirements.\n"
-        "3. Government grant of ₹ 15,00,000 received on 1st October 2024 toward acquiring non-depreciable freehold land costing ₹ 75,00,000.\n"
-        "4. Foreign exchange transaction: Goods imported on 15th January 2025 for US $ 50,000 when 1 USD = ₹ 83.00, remaining unsettled on 31st March 2025 when 1 USD = ₹ 84.50."
+        "The following particulars are stated in the Balance Sheet of Star Limited as on 31st March, 2023:\n"
+        "[TABLE]\n"
+        "Particulars | Amount\n"
+        "Deferred Tax Assets (Dr.) | 1,20,000\n"
+        "Deferred Tax Liabilities (Cr.) | 2,10,000\n"
+        "[/TABLE]\n"
+        "The following transactions were reported during the year 2023-24:\n"
+        "1. Depreciation as per accounting records : 12,00,000\n"
+        "2. Depreciation as per income tax records : 18,00,000\n"
+        "3. Tax Rate : 20%"
     )
 
     table_q3a = (
@@ -417,6 +441,12 @@ def generate_qbank_template(template_type: str = 'all') -> Tuple[io.BytesIO, str
         "Audit Fees | 75,000\n"
         "Depreciation on Plant | 3,10,000\n"
         "[/TABLE]\n\n"
+        "Additional Breakup of Other Payables:\n"
+        "[TABLE]\n"
+        "Particulars | Amount (₹)\n"
+        "Outstanding Bonus | 1,50,000\n"
+        "Staff Welfare Expense | 65,000\n"
+        "[/TABLE]\n\n"
         "You are required to calculate the total Employee Benefit Expense as per Schedule III of Companies Act, 2013."
     )
 
@@ -426,9 +456,17 @@ def generate_qbank_template(template_type: str = 'all') -> Tuple[io.BytesIO, str
         "Particulars | Amount (₹)\n"
         "Salaries & Employee Wages | 18,50,000\n"
         "Contribution to Provident Fund | 1,85,000\n"
-        "Total Employee Benefit Expense | 20,35,000\n"
+        "Outstanding Bonus | 1,50,000\n"
+        "Staff Welfare Expense | 65,000\n"
+        "Total Employee Benefit Expense | 22,50,000\n"
         "[/TABLE]\n\n"
-        "Note: Rent, Rates & Insurance and Audit Fees are classified under Other Expenses."
+        "Working Notes — Excluded Items:\n"
+        "[TABLE]\n"
+        "Particulars | Schedule III Head | Amount (₹)\n"
+        "Rent, Rates & Insurance | Other Expenses | 4,20,000\n"
+        "Audit Fees | Other Expenses | 75,000\n"
+        "Depreciation on Plant | Depreciation & Amortisation | 3,10,000\n"
+        "[/TABLE]"
     )
 
     table_q3b = (
@@ -485,36 +523,20 @@ def generate_qbank_template(template_type: str = 'all') -> Tuple[io.BytesIO, str
 
     cs_sample_rows = [
         [
-            "CS-01", "CA", "CA Intermediate", "Advanced Accounting", "Accounting Standards", "Case Scenarios",
-            "PYQ", "2025", "JAN", "Part I", "1", "MCQ", 2, "MEDIUM", "ACTIVE",
+            "CS-01", "CA", "CA Intermediate", "Advanced Accounting", "AS 22", "Practical Problems",
+            "Suggested Answers", "2025", "JAN", "Part I", "1", "MCQ", 2, "MEDIUM", "PUBLISHED",
             cs_passage,
-            "What is the amortization expense for the patent for FY 2024-25 (acquired on 1st July 2024)?",
-            "₹ 6,00,000", "₹ 4,50,000", "₹ 3,00,000", "Nil",
-            "B", "Full year amortization = ₹ 6,00,000. For 9 months = ₹ 4,50,000.", "AS 26, Patent", "Yes"
+            "What would be the value of the Deferred Tax Assets as on 31-03-2024?",
+            "1,52,000", "3,30,000", "1,23,600", "4,50,000",
+            "C", "Sample Model Only: DTA calculation based on timing differences at 20% tax rate.", "AS 22, Deferred Tax Assets", "Yes"
         ],
         [
-            "CS-01", "CA", "CA Intermediate", "Advanced Accounting", "Accounting Standards", "Case Scenarios",
-            "PYQ", "2025", "JAN", "Part I", "2", "MCQ", 2, "MEDIUM", "ACTIVE",
+            "CS-01", "CA", "CA Intermediate", "Advanced Accounting", "AS 22", "Practical Problems",
+            "Suggested Answers", "2025", "JAN", "Part I", "2", "MCQ", 2, "MEDIUM", "PUBLISHED",
             cs_passage,
-            "How should the research and development expenditures be recognized as per AS 26?",
-            "Both expensed to P&L", "Research ₹ 10L expensed; Development ₹ 18L capitalized", "Both capitalized", "Both deferred over 5 years",
-            "B", "Under AS 26, research costs are always expensed. Development costs meeting criteria are capitalized.", "AS 26, R&D", "No"
-        ],
-        [
-            "CS-01", "CA", "CA Intermediate", "Advanced Accounting", "Accounting Standards", "Case Scenarios",
-            "PYQ", "2025", "JAN", "Part I", "3", "MCQ", 2, "MEDIUM", "ACTIVE",
-            cs_passage,
-            "What is the foreign exchange gain or loss to be recognized in P&L on 31st March 2025 as per AS 11?",
-            "Loss of ₹ 75,000", "Gain of ₹ 75,000", "Loss of ₹ 1,50,000", "Nil",
-            "A", "Exchange difference = 50,000 * (84.50 - 83.00) = ₹ 75,000 (Loss).", "AS 11, Forex", "No"
-        ],
-        [
-            "CS-01", "CA", "CA Intermediate", "Advanced Accounting", "Accounting Standards", "Case Scenarios",
-            "PYQ", "2025", "JAN", "Part I", "4", "MCQ", 2, "HARD", "ACTIVE",
-            cs_passage,
-            "What is the net carrying amount of the freehold land under the capital approach as per AS 12?",
-            "₹ 75,00,000", "₹ 60,00,000", "₹ 90,00,000", "Nil",
-            "", "ICAI gave no correct option for this question in Jan 2025.", "AS 12, Grants", "No"
+            "What would be the value of the Deferred Tax Liabilities as on 31-03-2024?",
+            "1,23,600", "3,30,000", "1,52,000", "1,20,000",
+            "B", "Sample Model Only: Opening DTL ₹2,10,000 + Additional timing difference ₹1,20,000 = ₹3,30,000.", "AS 22, Deferred Tax Liabilities", "No"
         ],
     ]
 
@@ -621,33 +643,67 @@ def generate_qbank_template(template_type: str = 'all') -> Tuple[io.BytesIO, str
 
 def parse_excel_file_to_rows(file_obj: Any) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Optional[str]]:
     """
-    Parses any uploaded Excel workbook (.xlsx or .xls) into structured, validated data rows.
+    Parses any uploaded Excel workbook (.xlsx, .xls) or CSV (.csv) into structured, validated data rows.
     Handles multi-sheet workbooks, alias matching, table shape validation, and attempt normalization.
     Returns: (data_rows, error_rows, fatal_error_string)
     """
-    try:
-        wb = openpyxl.load_workbook(file_obj, data_only=True)
-    except Exception as e:
-        return [], [], f'Invalid Excel file: {str(e)}. Please upload a valid .xlsx file.'
+    file_name = (getattr(file_obj, 'name', '') or '').lower()
+    raw_sheets: List[Tuple[str, List[Tuple[Any, ...]]]] = []
 
-    # Identify target data sheets:
-    # 1. Prefer sheet explicitly named 'questions'
-    target_sheets = []
-    for name in wb.sheetnames:
-        if name.strip().lower() == 'questions':
-            target_sheets = [wb[name]]
-            break
+    def _try_parse_csv() -> Optional[List[Tuple[Any, ...]]]:
+        try:
+            if hasattr(file_obj, 'seek'):
+                file_obj.seek(0)
+            raw_bytes = file_obj.read()
+            if isinstance(raw_bytes, str):
+                text = raw_bytes
+            else:
+                try:
+                    text = raw_bytes.decode('utf-8-sig')
+                except UnicodeDecodeError:
+                    text = raw_bytes.decode('latin-1')
+            reader = csv.reader(io.StringIO(text))
+            return [tuple(r) for r in reader]
+        except Exception:
+            return None
 
-    # 2. Otherwise collect all non-instruction sheets (e.g. 1_MCQ_Questions, 2_Case_Scenarios, 3_Descriptive_Problems)
-    if not target_sheets:
-        target_sheets = [
-            wb[name] for name in wb.sheetnames
-            if not any(k in name.strip().lower() for k in ('instruct', 'guide', 'help', 'readme'))
-        ]
+    if file_name.endswith('.csv'):
+        csv_rows = _try_parse_csv()
+        if csv_rows is None:
+            return [], [], 'Invalid CSV file. Please upload a valid UTF-8 .csv or .xlsx file.'
+        raw_sheets = [('Questions', csv_rows)]
+    else:
+        try:
+            if hasattr(file_obj, 'seek'):
+                file_obj.seek(0)
+            wb = openpyxl.load_workbook(file_obj, data_only=True)
+            # Identify target data sheets:
+            # 1. Prefer sheet explicitly named 'questions'
+            target_sheets = []
+            for name in wb.sheetnames:
+                if name.strip().lower() == 'questions':
+                    target_sheets = [wb[name]]
+                    break
 
-    # 3. Fallback to active sheet
-    if not target_sheets:
-        target_sheets = [wb.active]
+            # 2. Otherwise collect all non-instruction sheets
+            if not target_sheets:
+                target_sheets = [
+                    wb[name] for name in wb.sheetnames
+                    if not any(k in name.strip().lower() for k in ('instruct', 'guide', 'help', 'readme'))
+                ]
+
+            # 3. Fallback to active sheet
+            if not target_sheets:
+                target_sheets = [wb.active]
+
+            raw_sheets = [(ws.title, list(ws.iter_rows(values_only=True))) for ws in target_sheets]
+        except Exception as e:
+            # Fallback: try parsing as CSV in case file has no .csv extension
+            csv_rows = _try_parse_csv()
+            if csv_rows and len(csv_rows) > 1:
+                raw_sheets = [('Questions', csv_rows)]
+            else:
+                return [], [], f'Invalid Excel/CSV file: {str(e)}. Please upload a valid .xlsx or .csv file.'
 
     # Map aliases for flexible header detection
     aliases = {
@@ -682,8 +738,7 @@ def parse_excel_file_to_rows(file_obj: Any) -> Tuple[List[Dict[str, Any]], List[
     data_rows = []
     error_rows = []
 
-    for ws in target_sheets:
-        raw_rows = list(ws.iter_rows(values_only=True))
+    for sheet_title, raw_rows in raw_sheets:
         if not raw_rows:
             continue
 
@@ -720,8 +775,8 @@ def parse_excel_file_to_rows(file_obj: Any) -> Tuple[List[Dict[str, Any]], List[
 
         # Only block if no question text / scenario context column can be identified at all
         if resolved_cols.get('question_text') is None and resolved_cols.get('case_scenario_context') is None:
-            if len(target_sheets) == 1:
-                return [], [], f'Missing required "Question Text" column in sheet "{ws.title}". Please ensure your Excel sheet has a Question, Question Text, or Statement column.'
+            if len(raw_sheets) == 1:
+                return [], [], f'Missing required "Question Text" column in sheet "{sheet_title}". Please ensure your file has a Question, Question Text, or Statement column.'
             continue
 
         # Helper to extract cell value
@@ -1344,14 +1399,23 @@ def import_excel_to_verification_batch(file_obj: Any, user: Any, batch_name: Opt
             scenarios_count += 1
             passage = max((r['context'] for r in group if r['context']), key=len, default=f"Case Scenario {gid}")
             passage_tables = next((r['context_tables'] for r in group if r['context_tables']), [])
+            packed_passage_tables = pack_tables(passage_tables)
             total_tables_count += len(passage_tables)
 
             subqs = []
             for s_idx, r in enumerate(group, start=1):
-                s_tbl = r['question_tables'][0] if r['question_tables'] else None
-                ans_tbl = r['answer_tables'][0] if r['answer_tables'] else None
+                s_tbl = pack_tables(r['question_tables'])
+                ans_tbl = pack_tables(r['answer_tables'])
                 if r['question_tables']: total_tables_count += len(r['question_tables'])
                 if r['answer_tables']: total_tables_count += len(r['answer_tables'])
+
+                sub_lvl, sub_ppr, sub_ch, sub_top = resolve_or_create_hierarchy(
+                    qualification=r['qualification'],
+                    level_name=r['level'],
+                    paper_name=r['paper'],
+                    chapter_name=r['chapter'],
+                    topic_name=r['topic']
+                )
 
                 opts = []
                 if r['question_type'] == 'MCQ':
@@ -1373,6 +1437,10 @@ def import_excel_to_verification_batch(file_obj: Any, user: Any, batch_name: Opt
                     'marks': r['marks'],
                     'is_approved': False,
                     'matching_status': 'matched',
+                    'suggested_chapter_id': sub_ch.id,
+                    'suggested_chapter_name': sub_ch.name,
+                    'suggested_topic_id': sub_top.id,
+                    'suggested_topic_name': sub_top.name,
                     'table_data': s_tbl,
                     'structured_table': s_tbl,
                     'options': opts,
@@ -1401,13 +1469,26 @@ def import_excel_to_verification_batch(file_obj: Any, user: Any, batch_name: Opt
                 'question_type': 'CASE_SCENARIO',
                 'marks': sum(sq['marks'] for sq in subqs) or 2,
                 'difficulty': group[0]['difficulty'],
+                'status': group[0]['status'],
+                'source': first_r['source'],
+                'year': first_r['year'],
+                'attempt': first_r['attempt'],
+                'section': first_r['section'] or 'Part I',
+                'is_important': any(r['is_important'] for r in group),
                 'is_approved': False,
                 'matching_status': 'matched',
                 'tags': group[0]['tags'],
+                'suggested_level_id': lvl_obj.id,
+                'suggested_level_name': lvl_obj.name,
+                'suggested_paper_id': ppr_obj.id,
+                'suggested_paper_name': ppr_obj.name,
                 'suggested_chapter_id': ch_obj.id,
+                'suggested_chapter_name': ch_obj.name,
                 'suggested_topic_id': top_obj.id,
-                'table_data': passage_tables[0] if passage_tables else None,
-                'structured_table': passage_tables[0] if passage_tables else None,
+                'suggested_topic_name': top_obj.name,
+                'table_data': packed_passage_tables,
+                'structured_table': packed_passage_tables,
+                'scenario_table_data': packed_passage_tables,
                 'options': [],
                 'subquestions': subqs,
                 'sub_questions': subqs,
@@ -1427,8 +1508,8 @@ def import_excel_to_verification_batch(file_obj: Any, user: Any, batch_name: Opt
             problems_count += 1
             subqs = []
             for s_idx, r in enumerate(group, start=1):
-                s_tbl = r['question_tables'][0] if r['question_tables'] else None
-                ans_tbl = r['answer_tables'][0] if r['answer_tables'] else None
+                s_tbl = pack_tables(r['question_tables'])
+                ans_tbl = pack_tables(r['answer_tables'])
                 if r['question_tables']: total_tables_count += len(r['question_tables'])
                 if r['answer_tables']: total_tables_count += len(r['answer_tables'])
 
@@ -1471,11 +1552,23 @@ def import_excel_to_verification_batch(file_obj: Any, user: Any, batch_name: Opt
                 'question_type': 'NORMAL',
                 'marks': sum(sq['marks'] for sq in subqs) or 10,
                 'difficulty': group[0]['difficulty'],
+                'status': group[0]['status'],
+                'source': first_r['source'],
+                'year': first_r['year'],
+                'attempt': first_r['attempt'],
+                'section': first_r['section'] or 'Part II',
+                'is_important': any(r['is_important'] for r in group),
                 'is_approved': False,
                 'matching_status': 'matched',
                 'tags': group[0]['tags'],
+                'suggested_level_id': lvl_obj.id,
+                'suggested_level_name': lvl_obj.name,
+                'suggested_paper_id': ppr_obj.id,
+                'suggested_paper_name': ppr_obj.name,
                 'suggested_chapter_id': ch_obj.id,
+                'suggested_chapter_name': ch_obj.name,
                 'suggested_topic_id': top_obj.id,
+                'suggested_topic_name': top_obj.name,
                 'table_data': None,
                 'structured_table': None,
                 'options': [],
@@ -1495,8 +1588,8 @@ def import_excel_to_verification_batch(file_obj: Any, user: Any, batch_name: Opt
         else:
             # Standalone question
             r = group[0]
-            s_tbl = r['question_tables'][0] if r['question_tables'] else None
-            ans_tbl = r['answer_tables'][0] if r['answer_tables'] else None
+            s_tbl = pack_tables(r['question_tables'])
+            ans_tbl = pack_tables(r['answer_tables'])
             if r['question_tables']: total_tables_count += len(r['question_tables'])
             if r['answer_tables']: total_tables_count += len(r['answer_tables'])
 
@@ -1520,11 +1613,23 @@ def import_excel_to_verification_batch(file_obj: Any, user: Any, batch_name: Opt
                 'question_type': 'MCQ' if r['question_type'] == 'MCQ' else 'NORMAL',
                 'marks': r['marks'],
                 'difficulty': r['difficulty'],
+                'status': r['status'],
+                'source': r['source'],
+                'year': r['year'],
+                'attempt': r['attempt'],
+                'section': r['section'] or ('Part I' if r['question_type'] == 'MCQ' else 'Part II'),
+                'is_important': r['is_important'],
                 'is_approved': False,
                 'matching_status': 'matched',
                 'tags': r['tags'],
+                'suggested_level_id': lvl_obj.id,
+                'suggested_level_name': lvl_obj.name,
+                'suggested_paper_id': ppr_obj.id,
+                'suggested_paper_name': ppr_obj.name,
                 'suggested_chapter_id': ch_obj.id,
+                'suggested_chapter_name': ch_obj.name,
                 'suggested_topic_id': top_obj.id,
+                'suggested_topic_name': top_obj.name,
                 'table_data': s_tbl,
                 'structured_table': s_tbl,
                 'options': opts,
@@ -1592,7 +1697,7 @@ def import_excel_to_verification_batch(file_obj: Any, user: Any, batch_name: Opt
         matched_answers_count=total_detected,
         tables_count=total_tables_count,
         mcqs_count=total_mcqs,
-        batch_payload={'sections': sections, 'target_question_type': 'ALL'}
+        batch_payload={'sections': sections, 'target_question_type': 'ALL', 'source_format': 'EXCEL'}
     )
 
     job = QuestionImportJob.objects.create(
@@ -1612,7 +1717,7 @@ def import_excel_to_verification_batch(file_obj: Any, user: Any, batch_name: Opt
         exam_year=int(first_r['year']) if str(first_r['year']).isdigit() else 2026,
         source=first_r['source'],
         question_pdf_filename=file_filename,
-        extracted_payload={'sections': sections, 'target_question_type': 'ALL'}
+        extracted_payload={'sections': sections, 'target_question_type': 'ALL', 'source_format': 'EXCEL'}
     )
 
     try:

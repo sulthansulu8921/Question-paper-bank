@@ -2736,12 +2736,57 @@ def publish_approved_questions_to_database(job, approved_only=True):
     if not sections:
         return 0, "No questions found in job payload to publish."
 
-    # Resolve target subject
-    target_subject = None
+    # Helper to safely serialize single table or list of tables into JSON string
+    def serialize_table_json(val):
+        if not val:
+            return None
+        if isinstance(val, str):
+            try:
+                parsed = json.loads(val)
+                return json.dumps(parsed) if parsed else None
+            except Exception:
+                return val
+        if isinstance(val, (list, dict)):
+            return json.dumps(val) if len(val) > 0 else None
+        return None
+
+    def normalize_tables_list(val):
+        if not val:
+            return []
+        if isinstance(val, str):
+            try:
+                val = json.loads(val)
+            except Exception:
+                return []
+        if isinstance(val, list):
+            return [t for t in val if isinstance(t, dict) and t.get("headers")]
+        if isinstance(val, dict) and val.get("headers"):
+            return [val]
+        return []
+
+    def merge_raw_bracket_tables(raw_text, existing_val):
+        if not raw_text or "[/TABLE]" not in raw_text.upper():
+            return raw_text, existing_val
+        from materials.excel_service import split_text_and_tables
+        existing_list = normalize_tables_list(existing_val)
+        cleaned, new_tables, _ = split_text_and_tables(raw_text)
+        if not new_tables:
+            return raw_text, existing_val
+        # If text had no existing indexed placeholders, replace with new_tables; else re-index appended tables
+        if not existing_list:
+            return cleaned, new_tables
+        offset = len(existing_list)
+        def shift_idx(m):
+            return f"[TABLE-{int(m.group(1)) + offset}]"
+        cleaned_shifted = re.sub(r"\[TABLE-(\d+)\]", shift_idx, cleaned)
+        return cleaned_shifted, existing_list + new_tables
+
+    # Resolve fallback target subject
+    fallback_subject = None
     if job.paper:
-        target_subject = Subject.objects.filter(name__icontains=job.paper.name.split("-")[-1].strip()).first()
-    if not target_subject:
-        target_subject = Subject.objects.first()
+        fallback_subject = Subject.objects.filter(name__icontains=job.paper.name.split("-")[-1].strip()).first()
+    if not fallback_subject:
+        fallback_subject = Subject.objects.first()
 
     published_count = 0
 
@@ -2755,8 +2800,11 @@ def publish_approved_questions_to_database(job, approved_only=True):
                 q_num = str(q.get("question_number", "")).strip() or "1"
                 q_text = q.get("question_text", "").strip()
                 post_tbl = str(q.get("post_table_text", "")).strip()
-                if post_tbl and "[TABLE" not in q_text:
-                    q_text = f"{q_text}\n\n[TABLE]\n\n{post_tbl}"
+                if post_tbl and post_tbl not in q_text:
+                    if "[TABLE" not in q_text:
+                        q_text = f"{q_text}\n\n[TABLE-1]\n\n{post_tbl}"
+                    else:
+                        q_text = f"{q_text}\n\n{post_tbl}"
                 case_scenario = q.get("case_scenario_passage", "").strip() if q.get("case_scenario_passage") else ""
                 q_type = q.get("question_type", "NORMAL").upper()
                 if q_type not in ['NORMAL', 'MCQ', 'THEORY', 'CASE_SCENARIO', 'MIXED']:
@@ -2764,18 +2812,25 @@ def publish_approved_questions_to_database(job, approved_only=True):
 
                 marks = q.get("marks") or 10
                 official_ans = q.get("official_answer", {}) or q.get("matched_answer", {})
-                correct_ans = official_ans.get("answer_text", "")
+                correct_ans = official_ans.get("answer_text", "") or official_ans.get("solution_text", "")
                 wn = official_ans.get("working_notes", "")
-                if wn:
-                    correct_ans = f"{correct_ans}\n\nWORKING NOTES:\n{wn}"
+                if wn and wn not in correct_ans:
+                    correct_ans = f"{correct_ans}\n\nWORKING NOTES:\n{wn}".strip()
 
-                # Table data
-                table_obj = q.get("table_data") or q.get("structured_table")
-                ans_table_obj = official_ans.get("answer_table_data") or official_ans.get("structured_table")
-                table_json = json.dumps(table_obj) if table_obj else None
-                ans_table_json = json.dumps(ans_table_obj) if ans_table_obj else None
+                # Table data (supports single dict or list of tables; also parses raw [TABLE]...[/TABLE] if pasted inline)
+                raw_q_tbl = q.get("scenario_table_data") if (q_type == 'CASE_SCENARIO' and q.get("scenario_table_data")) else (q.get("table_data") or q.get("structured_table"))
+                if q_type == 'CASE_SCENARIO' and case_scenario:
+                    case_scenario, raw_q_tbl = merge_raw_bracket_tables(case_scenario, raw_q_tbl)
+                else:
+                    q_text, raw_q_tbl = merge_raw_bracket_tables(q_text, raw_q_tbl)
 
-                # Resolve ICAI Topic
+                raw_ans_tbl = official_ans.get("answer_table_data") or official_ans.get("structured_table")
+                correct_ans, raw_ans_tbl = merge_raw_bracket_tables(correct_ans, raw_ans_tbl)
+
+                table_json = serialize_table_json(raw_q_tbl)
+                ans_table_json = serialize_table_json(raw_ans_tbl)
+
+                # Resolve ICAI Topic & Paper-matched Subject
                 target_icai_topic = None
                 if q.get("suggested_topic_id"):
                     target_icai_topic = ICAITopic.objects.filter(id=q["suggested_topic_id"]).first()
@@ -2786,20 +2841,26 @@ def publish_approved_questions_to_database(job, approved_only=True):
                 if not target_icai_topic:
                     target_icai_topic = job.topic
 
-                sec_label = "Part II" if re.search(r'\bpart\s*[-_–]?\s*ii\b', sec_title, re.I) else ("Part I" if re.search(r'\bpart\s*[-_–]?\s*i\b', sec_title, re.I) else (sec_title[:10] if sec_title else "Part I"))
+                target_subject = fallback_subject
+                q_paper = None
+                if target_icai_topic and getattr(target_icai_topic, 'chapter', None) and getattr(target_icai_topic.chapter, 'paper', None):
+                    q_paper = target_icai_topic.chapter.paper
+                elif q.get("suggested_paper_id"):
+                    q_paper = ICAIPaper.objects.filter(id=q["suggested_paper_id"]).first()
+                if q_paper:
+                    matched_subj = Subject.objects.filter(name__icontains=q_paper.name.split("-")[-1].strip()).first()
+                    if matched_subj:
+                        target_subject = matched_subj
 
-                # Create or update SubjectiveQuestion with tenant isolation (idempotent)
-                lookup_kwargs = {
-                    "source": job.source or "Mock Test Paper",
-                    "attempt": job.exam_session or "MAY",
-                    "year": str(job.exam_year or 2026),
-                    "section": sec_label,
-                    "q_no": q_num,
-                }
-                if job.institution:
-                    lookup_kwargs["institution"] = job.institution
-                else:
-                    lookup_kwargs["is_platform_wide"] = True
+                q_source = q.get("source") or job.source or "Mock Test Paper"
+                q_attempt = q.get("attempt") or job.exam_session or "MAY"
+                q_year = str(q.get("year") or job.exam_year or 2026)
+                raw_q_section = str(q.get("section") or "").strip()
+                sec_label = raw_q_section or (
+                    "Part II" if re.search(r'\bpart\s*[-_–]?\s*ii\b', sec_title, re.I)
+                    else ("Part I" if re.search(r'\bpart\s*[-_–]?\s*i\b', sec_title, re.I)
+                    else (sec_title[:10] if sec_title else "Part I"))
+                )
 
                 tags_val = q.get("tags") or []
                 if isinstance(tags_val, list):
@@ -2807,49 +2868,87 @@ def publish_approved_questions_to_database(job, approved_only=True):
                 else:
                     tags_str = str(tags_val)
 
-                db_q, created = SubjectiveQuestion.objects.update_or_create(
-                    **lookup_kwargs,
-                    defaults={
-                        "subject": target_subject,
-                        "icai_topic": target_icai_topic,
-                        "chapter": job.chapter if job.chapter else (target_icai_topic.chapter if (target_icai_topic and hasattr(target_icai_topic, 'chapter')) else None),
-                        "section": sec_label,
-                        "question_type": q_type,
-                        "marks": marks,
-                        "difficulty": q.get("difficulty") or "MEDIUM",
-                        "status": "PUBLISHED",
-                        "institution": job.institution,
-                        "is_platform_wide": job.is_platform_wide,
-                        "question_text": q_text,
-                        "case_scenario_passage": case_scenario,
-                        "correct_answer": correct_ans,
-                        "explanation": official_ans.get("ai_explanation") or official_ans.get("explanation") or "",
-                        "related_concept": q.get("related_concept") or "",
-                        "tags": tags_str,
-                        "table_data": table_json,
-                        "answer_table_data": ans_table_json,
-                        "created_by": job.created_by,
-                        "pdf_url": job.question_pdf.url if job.question_pdf else None,
-                        "original_question_number": q_num,
-                    }
+                # Idempotent lookup scoped to tenant + paper + source + attempt + year + section + q_no
+                qs = SubjectiveQuestion.objects.filter(
+                    source=q_source,
+                    attempt=q_attempt,
+                    year=q_year,
+                    section=sec_label,
+                    q_no=q_num,
                 )
+                if job.institution:
+                    qs = qs.filter(institution=job.institution)
+                else:
+                    qs = qs.filter(is_platform_wide=True)
+                if q_paper:
+                    qs = qs.filter(icai_topic__chapter__paper=q_paper)
+                elif target_subject:
+                    qs = qs.filter(subject=target_subject)
 
-                # If question has a scenario narrative, create/link the Scenario record
-                scenario_obj = None
+                defaults = {
+                    "subject": target_subject,
+                    "icai_topic": target_icai_topic,
+                    "chapter": job.chapter if job.chapter else (target_icai_topic.chapter if (target_icai_topic and hasattr(target_icai_topic, 'chapter')) else None),
+                    "question_type": q_type,
+                    "marks": marks,
+                    "difficulty": q.get("difficulty") or "MEDIUM",
+                    "status": "PUBLISHED",
+                    "is_important": bool(q.get("is_important", False)),
+                    "institution": job.institution,
+                    "is_platform_wide": job.is_platform_wide,
+                    "question_text": q_text,
+                    "case_scenario_passage": case_scenario,
+                    "correct_answer": correct_ans,
+                    "explanation": official_ans.get("ai_explanation") or official_ans.get("explanation") or "",
+                    "related_concept": q.get("related_concept") or "",
+                    "tags": tags_str,
+                    "table_data": table_json,
+                    "answer_table_data": ans_table_json,
+                    "created_by": job.created_by,
+                    "pdf_url": job.question_pdf.url if job.question_pdf else None,
+                    "original_question_number": q_num,
+                }
+
+                db_q = qs.first()
+                if db_q:
+                    for k, v in defaults.items():
+                        setattr(db_q, k, v)
+                    db_q.save()
+                    created = False
+                else:
+                    db_q = SubjectiveQuestion.objects.create(
+                        source=q_source,
+                        attempt=q_attempt,
+                        year=q_year,
+                        section=sec_label,
+                        q_no=q_num,
+                        **defaults
+                    )
+                    created = True
+
+                # If question has a scenario narrative, create or update the Scenario record
+                scenario_obj = db_q.scenario
                 if case_scenario:
                     q_pages = q.get("source_pages", [])
                     p_start = q_pages[0] if q_pages else None
                     p_end = q_pages[-1] if q_pages else None
-                    scenario_obj = Scenario.objects.create(
-                        import_batch=job.batch,
-                        parent_question=db_q,
-                        scenario_text=case_scenario,
-                        table_data=table_json,
-                        source_page_start=p_start,
-                        source_page_end=p_end
-                    )
-                    db_q.scenario = scenario_obj
-                    db_q.save()
+                    if scenario_obj:
+                        scenario_obj.scenario_text = case_scenario
+                        scenario_obj.table_data = table_json
+                        scenario_obj.import_batch = job.batch
+                        scenario_obj.parent_question = db_q
+                        scenario_obj.save()
+                    else:
+                        scenario_obj = Scenario.objects.create(
+                            import_batch=job.batch,
+                            parent_question=db_q,
+                            scenario_text=case_scenario,
+                            table_data=table_json,
+                            source_page_start=p_start,
+                            source_page_end=p_end
+                        )
+                        db_q.scenario = scenario_obj
+                        db_q.save(update_fields=['scenario'])
 
                 # Reset and recreate QuestionOptions
                 db_q.options.all().delete()
@@ -2875,10 +2974,15 @@ def publish_approved_questions_to_database(job, approved_only=True):
                         sq_marks = sq.get("marks") or 2
                         sq_type = "MCQ" if (sq.get("question_type") == "MCQ" or sq.get("options")) else "NORMAL"
                         sq_ans = sq.get("official_answer", {}) or sq.get("matched_answer", {})
-                        sq_ans_text = sq_ans.get("answer_text", "")
+                        sq_ans_text = sq_ans.get("answer_text", "") or sq_ans.get("solution_text", "")
                         sq_wn = sq_ans.get("working_notes", "")
-                        if sq_wn:
-                            sq_ans_text = f"{sq_ans_text}\n\nWORKING NOTES:\n{sq_wn}"
+                        if sq_wn and sq_wn not in sq_ans_text:
+                            sq_ans_text = f"{sq_ans_text}\n\nWORKING NOTES:\n{sq_wn}".strip()
+
+                        sq_raw_tbl = sq.get("table_data") or sq.get("structured_table")
+                        sq_text, sq_raw_tbl = merge_raw_bracket_tables(sq_text, sq_raw_tbl)
+                        sq_raw_ans_tbl = sq_ans.get("answer_table_data") or sq_ans.get("structured_table")
+                        sq_ans_text, sq_raw_ans_tbl = merge_raw_bracket_tables(sq_ans_text, sq_raw_ans_tbl)
 
                         sub_q = SubQuestion.objects.create(
                             parent_question=db_q,
@@ -2891,8 +2995,8 @@ def publish_approved_questions_to_database(job, approved_only=True):
                             question_type=sq_type,
                             marks=sq_marks,
                             correct_answer=sq_ans_text,
-                            table_data=json.dumps(sq.get("table_data") or sq.get("structured_table")) if (sq.get("table_data") or sq.get("structured_table")) else None,
-                            answer_table_data=json.dumps(sq_ans.get("answer_table_data") or sq_ans.get("structured_table")) if (sq_ans.get("answer_table_data") or sq_ans.get("structured_table")) else None
+                            table_data=serialize_table_json(sq_raw_tbl),
+                            answer_table_data=serialize_table_json(sq_raw_ans_tbl)
                         )
 
                         # Subquestion options if MCQ
@@ -2917,7 +3021,8 @@ def publish_approved_questions_to_database(job, approved_only=True):
                             answer_source_page=sq_page
                         )
                 else:
-                    # Independent question with no subquestions: create root Answer record
+                    # Independent question with no subquestions: replace root Answer record cleanly
+                    db_q.answer_records.filter(sub_question__isnull=True).delete()
                     main_pages = official_ans.get("source_pages", [])
                     main_page = main_pages[0] if main_pages else None
                     Answer.objects.create(
