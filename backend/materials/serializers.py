@@ -282,15 +282,15 @@ class SubjectiveQuestionSerializer(serializers.ModelSerializer):
         return question
 
     def update(self, instance, validated_data):
-        parts_data = validated_data.pop('parts', [])
-        options_data = validated_data.pop('options', [])
+        parts_data = validated_data.pop('parts', None)
+        options_data = validated_data.pop('options', None)
         
-        # Auto-parse options from text if MCQ and options_data is empty
+        # Auto-parse options from text if MCQ and options_data is explicitly passed as empty
         question_text = validated_data.get('question_text', instance.question_text)
         question_type = validated_data.get('question_type', instance.question_type)
         correct_answer = validated_data.get('correct_answer', instance.correct_answer)
         
-        if question_type == 'MCQ' and not options_data:
+        if question_type == 'MCQ' and options_data is not None and not options_data:
             cleaned_text, parsed_options = parse_mcq_options_helper(question_text, correct_answer)
             if parsed_options:
                 validated_data['question_text'] = cleaned_text
@@ -298,50 +298,52 @@ class SubjectiveQuestionSerializer(serializers.ModelSerializer):
                 
         instance = super().update(instance, validated_data)
         
-        # Sync top-level options
-        instance.options.all().delete()
-        for opt in options_data:
-            QuestionOption.objects.create(question=instance, **opt)
+        # Sync top-level options only when explicitly included
+        if options_data is not None:
+            instance.options.all().delete()
+            for opt in options_data:
+                QuestionOption.objects.create(question=instance, **opt)
             
-        # Sync parts and their options
-        instance.parts.all().delete()
-        for part_data in parts_data:
-            opt_a = part_data.pop('option_a', None)
-            opt_b = part_data.pop('option_b', None)
-            opt_c = part_data.pop('option_c', None)
-            opt_d = part_data.pop('option_d', None)
-            mcq_corr = part_data.pop('mcq_correct_option', None)
-            
-            part_options = part_data.pop('options', [])
-            part_type = part_data.get('question_type', 'NORMAL')
-            
-            if part_type == 'MCQ' and not part_options:
-                if any([opt_a, opt_b, opt_c, opt_d]):
-                    opts_to_add = [
-                        ('A', opt_a),
-                        ('B', opt_b),
-                        ('C', opt_c),
-                        ('D', opt_d),
-                    ]
-                    for idx, (label, text) in enumerate(opts_to_add):
-                        if text:
-                            is_corr = (mcq_corr is not None and mcq_corr.strip().upper() == label)
-                            part_options.append({
-                                'text': text,
-                                'is_correct': is_corr,
-                                'order': idx
-                            })
-                else:
-                    part_text = part_data.get('question_text', '')
-                    part_ans = part_data.get('correct_answer', '')
-                    cleaned_text, parsed_options = parse_mcq_options_helper(part_text, part_ans)
-                    if parsed_options:
-                        part_data['question_text'] = cleaned_text
-                        part_options = parsed_options
-                        
-            part = SubQuestion.objects.create(parent_question=instance, **part_data)
-            for p_opt in part_options:
-                QuestionOption.objects.create(sub_question=part, **p_opt)
+        # Sync parts and their options only when explicitly included
+        if parts_data is not None:
+            instance.parts.all().delete()
+            for part_data in parts_data:
+                opt_a = part_data.pop('option_a', None)
+                opt_b = part_data.pop('option_b', None)
+                opt_c = part_data.pop('option_c', None)
+                opt_d = part_data.pop('option_d', None)
+                mcq_corr = part_data.pop('mcq_correct_option', None)
+                
+                part_options = part_data.pop('options', [])
+                part_type = part_data.get('question_type', 'NORMAL')
+                
+                if part_type == 'MCQ' and not part_options:
+                    if any([opt_a, opt_b, opt_c, opt_d]):
+                        opts_to_add = [
+                            ('A', opt_a),
+                            ('B', opt_b),
+                            ('C', opt_c),
+                            ('D', opt_d),
+                        ]
+                        for idx, (label, text) in enumerate(opts_to_add):
+                            if text:
+                                is_corr = (mcq_corr is not None and mcq_corr.strip().upper() == label)
+                                part_options.append({
+                                    'text': text,
+                                    'is_correct': is_corr,
+                                    'order': idx
+                                })
+                    else:
+                        part_text = part_data.get('question_text', '')
+                        part_ans = part_data.get('correct_answer', '')
+                        cleaned_text, parsed_options = parse_mcq_options_helper(part_text, part_ans)
+                        if parsed_options:
+                            part_data['question_text'] = cleaned_text
+                            part_options = parsed_options
+                            
+                part = SubQuestion.objects.create(parent_question=instance, **part_data)
+                for p_opt in part_options:
+                    QuestionOption.objects.create(sub_question=part, **p_opt)
                 
         return instance
 

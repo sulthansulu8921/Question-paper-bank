@@ -2852,9 +2852,9 @@ def publish_approved_questions_to_database(job, approved_only=True):
                     if matched_subj:
                         target_subject = matched_subj
 
-                q_source = q.get("source") or job.source or "Mock Test Paper"
-                q_attempt = q.get("attempt") or job.exam_session or "MAY"
-                q_year = str(q.get("year") or job.exam_year or 2026)
+                q_source = str(q.get("source") or "").strip() or str(job.source or "").strip() or "Mock Test Paper"
+                q_attempt = str(q.get("attempt") or "").strip() or str(job.exam_session or "").strip() or "MAY"
+                q_year = str(q.get("year") or job.exam_year or 2026).strip()
                 raw_q_section = str(q.get("section") or "").strip()
                 sec_label = raw_q_section or (
                     "Part II" if re.search(r'\bpart\s*[-_–]?\s*ii\b', sec_title, re.I)

@@ -14,7 +14,7 @@ import '@/styles/admin/AddQuestion.css';
 
 // ─── Constants ────────────────────────────────────────────────────
 const SOURCES = [
-    'MTP-01', 'MTP-02', 'RTP', 'Suggested Answers',
+    'PYQ', 'MTP-01', 'MTP-02', 'RTP', 'Suggested Answers',
     'Model Test Paper 1', 'Model Test Paper 2', 'Model Test Paper 3', 'Model Test Paper 4',
     'Model Test Paper 5', 'Model Test Paper 6', 'Model Test Paper 7', 'Model Test Paper 8', 'Other'
 ];
@@ -2547,6 +2547,9 @@ export default function AddQuestion() {
                             <div className="form-group span-5">
                                 <label className="text-xs font-bold text-slate-500">Metadata Source</label>
                                 <select className="form-input mt-1 w-full" value={form.source} onChange={e => set('source', e.target.value)}>
+                                    {form.source && !SOURCES.includes(form.source) && (
+                                        <option value={form.source}>{form.source}</option>
+                                    )}
                                     {SOURCES.map(s => <option key={s} value={s}>{s}</option>)}
                                 </select>
                             </div>

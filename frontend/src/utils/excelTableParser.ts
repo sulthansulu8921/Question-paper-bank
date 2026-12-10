@@ -15,6 +15,7 @@ export interface ParsedExcelQuestionRow {
     chapter: string;
     topic: string;
     source: string;
+    hasExplicitSource: boolean;
     year: string;
     attempt: string;
     section: string;
@@ -62,7 +63,7 @@ const COLUMN_ALIASES: Record<string, string[]> = {
     paper: ['paper', 'exam_paper', 'subject', 'subject_name', 'paper_name', 'sub', 'course_subject'],
     chapter: ['chapter', 'exam_chapter', 'unit', 'module', 'chapter_name', 'topic_chapter', 'lesson', 'ch'],
     topic: ['topic', 'exam_topic', 'sub_topic', 'topic_name', 'concept', 'subtopic', 'section_name'],
-    source: ['source', 'exam_source', 'origin', 'exam_type', 'material_type', 'source_type'],
+    source: ['source', 'exam_source', 'origin', 'exam_type', 'material_type', 'source_type', 'question_source', 'paper_source'],
     year: ['year', 'exam_year', 'session_year', 'yr'],
     attempt: ['attempt', 'exam_attempt', 'month', 'session', 'exam_session', 'att'],
     section: ['section', 'part', 'group_section', 'sec'],
@@ -472,6 +473,8 @@ export async function parseExcelOrCsvRowsClient(file: File): Promise<ParsedExcel
             const { cleanText: questionClean, tables: questionTables } = splitTextAndTablesClient(qTextRaw);
             const { cleanText: answerClean, tables: answerTables } = splitTextAndTablesClient(getVal(rVals, 'answer_solution'));
 
+            const rawSource = getVal(rVals, 'source');
+
             parsedRows.push({
                 rowNum: i + 1,
                 groupId: getVal(rVals, 'group_id'),
@@ -480,7 +483,8 @@ export async function parseExcelOrCsvRowsClient(file: File): Promise<ParsedExcel
                 paper: getVal(rVals, 'paper') || 'Advanced Accounting',
                 chapter: getVal(rVals, 'chapter') || '',
                 topic: getVal(rVals, 'topic') || '',
-                source: getVal(rVals, 'source') || 'PYQ',
+                source: rawSource || 'PYQ',
+                hasExplicitSource: Boolean(rawSource),
                 year: getVal(rVals, 'year') || '2025',
                 attempt: normalizeAttempt(getVal(rVals, 'attempt')),
                 section: getVal(rVals, 'section'),
@@ -536,15 +540,50 @@ function findMatchingRow(
     return undefined;
 }
 
+export interface ExcelHydrationOptions {
+    overrideClassification?: boolean;
+    preserveExisting?: boolean;
+}
+
 export function applyParsedExcelTablesToPayload(
     payload: any,
-    rows: ParsedExcelQuestionRow[]
+    rows: ParsedExcelQuestionRow[],
+    options?: ExcelHydrationOptions
 ): { updatedPayload: any; hydratedCount: number; totalTables: number } {
     if (!payload?.sections || !Array.isArray(payload.sections) || rows.length === 0) {
         return { updatedPayload: payload, hydratedCount: 0, totalTables: 0 };
     }
 
     const nextPayload = JSON.parse(JSON.stringify(payload));
+    const overrideCls = Boolean(options?.overrideClassification ?? nextPayload.override_classification);
+    if (options?.overrideClassification !== undefined) {
+        nextPayload.override_classification = overrideCls;
+    }
+
+    const applyRowMetadata = (targetQ: any, row: ParsedExcelQuestionRow): boolean => {
+        let changed = false;
+        if (!overrideCls && row.hasExplicitSource && row.source) {
+            const curSrc = String(targetQ.source || '').trim();
+            if (!options?.preserveExisting || !curSrc || curSrc === 'Mock Test Paper' || curSrc === 'Mock Test Paper – Series I') {
+                if (curSrc !== row.source) {
+                    targetQ.source = row.source;
+                    changed = true;
+                }
+            }
+        } else if (!targetQ.source && row.source) {
+            targetQ.source = row.source;
+            changed = true;
+        }
+        if (!targetQ.suggested_level_name && row.level) { targetQ.suggested_level_name = row.level; changed = true; }
+        if (!targetQ.suggested_paper_name && row.paper) { targetQ.suggested_paper_name = row.paper; changed = true; }
+        if (!targetQ.year && row.year) { targetQ.year = row.year; changed = true; }
+        if (!targetQ.attempt && row.attempt) { targetQ.attempt = row.attempt; changed = true; }
+        if (!targetQ.section && row.section) { targetQ.section = row.section; changed = true; }
+        if (!targetQ.tags && row.tags) { targetQ.tags = row.tags; changed = true; }
+        if (targetQ.is_important === undefined && row.isImportant) { targetQ.is_important = row.isImportant; changed = true; }
+        return changed;
+    };
+
     let hydratedCount = 0;
     const usedRowNums = new Set<number>();
 
@@ -556,7 +595,7 @@ export function applyParsedExcelTablesToPayload(
             if (isScenario) {
                 const nG = normKey(q.question_number);
                 const groupRows = rows.filter((r) => normKey(r.groupId) === nG);
-                const ctxRow = groupRows.find((r) => r.contextTables.length > 0) || groupRows[0];
+                const ctxRow = groupRows.find((r) => r.contextTables.length > 0) || groupRows.find((r) => r.hasExplicitSource && r.source) || groupRows[0];
                 if (ctxRow) {
                     if (ctxRow.contextTables.length > 0) {
                         q.case_scenario_passage = ctxRow.contextClean || q.case_scenario_passage;
@@ -565,17 +604,15 @@ export function applyParsedExcelTablesToPayload(
                         q.structured_table = ctxRow.contextTables;
                         hydratedCount++;
                     }
-                    if (!q.suggested_level_name && ctxRow.level) q.suggested_level_name = ctxRow.level;
-                    if (!q.suggested_paper_name && ctxRow.paper) q.suggested_paper_name = ctxRow.paper;
-                    if (!q.source && ctxRow.source) q.source = ctxRow.source;
-                    if (!q.year && ctxRow.year) q.year = ctxRow.year;
-                    if (!q.attempt && ctxRow.attempt) q.attempt = ctxRow.attempt;
+                    const metaRow = groupRows.find((r) => r.hasExplicitSource && r.source) || ctxRow;
+                    if (applyRowMetadata(q, metaRow)) hydratedCount++;
                 }
             }
 
             if (subList.length > 0) {
                 const nG = normKey(q.question_number);
                 const groupRows = rows.filter((r) => normKey(r.groupId) === nG);
+                const matchedGroupRows: ParsedExcelQuestionRow[] = [];
 
                 subList.forEach((sq: any, sIdx: number) => {
                     const sqId = sq.sub_question_number || sq.identifier || '';
@@ -583,6 +620,7 @@ export function applyParsedExcelTablesToPayload(
                         || (sIdx < groupRows.length && !usedRowNums.has(groupRows[sIdx].rowNum) ? groupRows[sIdx] : undefined);
                     if (!row) return;
                     usedRowNums.add(row.rowNum);
+                    matchedGroupRows.push(row);
 
                     if (row.questionTables.length > 0) {
                         sq.question_text = row.questionClean || sq.question_text;
@@ -605,6 +643,15 @@ export function applyParsedExcelTablesToPayload(
                         hydratedCount++;
                     }
                 });
+
+                if (!isScenario) {
+                    const metaCandidates = matchedGroupRows.length > 0 ? matchedGroupRows : groupRows;
+                    const metaRow = metaCandidates.find((r) => r.hasExplicitSource && r.source) || metaCandidates[0];
+                    if (metaRow && applyRowMetadata(q, metaRow)) {
+                        hydratedCount++;
+                    }
+                }
+
                 q.subquestions = subList;
                 q.sub_questions = subList;
             } else {
@@ -631,14 +678,7 @@ export function applyParsedExcelTablesToPayload(
                         q.official_answer.structured_table = row.answerTables;
                         hydratedCount++;
                     }
-                    if (!q.suggested_level_name && row.level) q.suggested_level_name = row.level;
-                    if (!q.suggested_paper_name && row.paper) q.suggested_paper_name = row.paper;
-                    if (!q.source && row.source) q.source = row.source;
-                    if (!q.year && row.year) q.year = row.year;
-                    if (!q.attempt && row.attempt) q.attempt = row.attempt;
-                    if (!q.section && row.section) q.section = row.section;
-                    if (!q.tags && row.tags) q.tags = row.tags;
-                    if (q.is_important === undefined && row.isImportant) q.is_important = row.isImportant;
+                    if (applyRowMetadata(q, row)) hydratedCount++;
                 }
             }
         }
@@ -688,7 +728,8 @@ export function countPayloadTables(payload: any): number {
 
 export async function hydrateBatchPayloadFromExcelFile(
     batchId: string,
-    file: File
+    file: File,
+    options?: ExcelHydrationOptions
 ): Promise<{ hydratedCount: number; totalTables: number }> {
     const rows = await parseExcelOrCsvRowsClient(file);
     if (rows.length === 0) {
@@ -699,7 +740,7 @@ export async function hydrateBatchPayloadFromExcelFile(
     const existingPayload = payloadResp.data?.payload || payloadResp.data || {};
     const existingTables = countPayloadTables(existingPayload);
 
-    const { updatedPayload, hydratedCount, totalTables } = applyParsedExcelTablesToPayload(existingPayload, rows);
+    const { updatedPayload, hydratedCount, totalTables } = applyParsedExcelTablesToPayload(existingPayload, rows, options);
 
     if (totalTables > existingTables || hydratedCount > 0) {
         await api.put(`/materials/import-batches/${batchId}/payload/`, {

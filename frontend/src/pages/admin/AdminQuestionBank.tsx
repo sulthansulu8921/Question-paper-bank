@@ -108,6 +108,14 @@ export default function AdminQuestionBank() {
         return Array.from(new Set(years)).sort((a: any, b: any) => b - a) as any[];
     }, [questions]);
 
+    const availableSources = useMemo(() => {
+        const set = new Set<string>(['PYQ', ...SOURCES]);
+        (questions as any[]).forEach((q: any) => {
+            if (q.source && String(q.source).trim()) set.add(String(q.source).trim());
+        });
+        return Array.from(set);
+    }, [questions]);
+
     const toggleSort = (key: string) => {
         if (sortKey === key) setSortDir(d => d === 'asc' ? 'desc' : 'asc');
         else { setSortKey(key); setSortDir('asc'); }
@@ -398,7 +406,7 @@ export default function AdminQuestionBank() {
                         <div style={{ display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap' }}>
                             <select className="form-input" style={{ minWidth: '160px' }} value={filterSource} onChange={e => setFilterSource(e.target.value)}>
                                 <option value="">All Sources</option>
-                                {SOURCES.map(s => <option key={s} value={s}>{s}</option>)}
+                                {availableSources.map(s => <option key={s} value={s}>{s}</option>)}
                             </select>
                             <select className="form-input" style={{ minWidth: '160px' }} value={filterAttempt} onChange={e => setFilterAttempt(e.target.value)}>
                                 <option value="">All Attempts</option>

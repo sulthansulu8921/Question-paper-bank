@@ -1145,6 +1145,7 @@ export default function AdminAIQuestionImport() {
     const [examSession, setExamSession] = useState('May');
     const [examYear, setExamYear] = useState('2026');
     const [source, setSource] = useState('Mock Test Paper – Series I');
+    const [excelSource, setExcelSource] = useState('');
     const [icaiFilter, setIcaiFilter] = useState<ICAISelection>({
         levelId: '',
         paperId: '',
@@ -1817,7 +1818,7 @@ export default function AdminAIQuestionImport() {
             if (caLevel) formData.append('ca_level', caLevel);
             if (examSession) formData.append('exam_session', examSession);
             if (examYear) formData.append('exam_year', examYear);
-            if (source) formData.append('source', source);
+            if (excelSource.trim()) formData.append('source', excelSource.trim());
             formData.append('target_question_type', targetQuestionType);
             if (overrideExcelClassification) formData.append('override_classification', 'true');
 
@@ -1830,7 +1831,9 @@ export default function AdminAIQuestionImport() {
             let tblCount = resData.tables_count ?? resData.table_count ?? 0;
             if (batchId && excelFile) {
                 try {
-                    const hydration = await hydrateBatchPayloadFromExcelFile(String(batchId), excelFile);
+                    const hydration = await hydrateBatchPayloadFromExcelFile(String(batchId), excelFile, {
+                        overrideClassification: overrideExcelClassification,
+                    });
                     if (hydration.totalTables > tblCount) {
                         tblCount = hydration.totalTables;
                     }
@@ -1859,7 +1862,9 @@ export default function AdminAIQuestionImport() {
                     try {
                         const parsedRows = await parseExcelOrCsvRowsClient(excelFile);
                         if (parsedRows.length > 0) {
-                            const applied = applyParsedExcelTablesToPayload(payload, parsedRows);
+                            const applied = applyParsedExcelTablesToPayload(payload, parsedRows, {
+                                overrideClassification: overrideExcelClassification,
+                            });
                             payload = applied.updatedPayload;
                             if (applied.totalTables > tblCount) {
                                 tblCount = applied.totalTables;
@@ -3104,6 +3109,203 @@ export default function AdminAIQuestionImport() {
         }
     };
 
+    // Publish batch/job while ensuring each question's Excel/workspace SOURCE is preserved in DB
+    const publishPayloadWithSourcePreservation = async (
+        payloadToSave: any,
+        approvedOnly: boolean
+    ): Promise<{ publishedCount: number; updatedRecord: any }> => {
+        const targetQuestions: any[] = [];
+        for (const sec of payloadToSave?.sections || []) {
+            for (const q of sec?.questions || []) {
+                if (!approvedOnly || q?.is_approved) {
+                    targetQuestions.push(q);
+                }
+            }
+        }
+
+        const getDesiredSource = (q: any): string =>
+            String(q?.source || activeBatch?.source || activeJob?.source || '').trim();
+
+        const distinctSources = Array.from(
+            new Set(targetQuestions.map(getDesiredSource).filter(Boolean))
+        );
+
+        const batchJobs = activeBatch?.jobs || [];
+        const primaryJobId =
+            batchJobs[0]?.id ||
+            (activeJob?.id && activeJob.id !== activeBatch?.id ? activeJob.id : undefined);
+
+        if (distinctSources.length === 1) {
+            const singleSource = distinctSources[0];
+            for (const j of batchJobs) {
+                if (j?.id && j.source !== singleSource) {
+                    await api.patch(`/materials/import-jobs/${j.id}/`, { source: singleSource }).catch(() => {});
+                }
+            }
+            if (batchJobs.length === 0 && primaryJobId) {
+                await api.patch(`/materials/import-jobs/${primaryJobId}/`, { source: singleSource }).catch(() => {});
+            }
+            if (activeBatch?.id && activeBatch.source !== singleSource) {
+                await api.patch(`/materials/import-batches/${activeBatch.id}/`, { source: singleSource }).catch(() => {});
+            }
+        }
+
+        const publishStartedMs = Date.now();
+        let initialCount = targetQuestions.length;
+
+        if (activeBatch) {
+            await api.put(`/materials/import-batches/${activeBatch.id}/payload/`, { payload: payloadToSave });
+            if (!approvedOnly) {
+                await api.post(`/materials/import-batches/${activeBatch.id}/approve/`, { approve_all: true });
+            }
+            const resp = await api.post(`/materials/import-batches/${activeBatch.id}/publish/`, {
+                approved_only: approvedOnly,
+            });
+            initialCount = resp.data?.published_count || targetQuestions.length;
+        } else if (activeJob) {
+            await api.put(`/materials/import-jobs/${activeJob.id}/payload/`, { payload: payloadToSave });
+            if (!approvedOnly) {
+                await api.post(`/materials/import-jobs/${activeJob.id}/approve/`, { approve_all: true });
+            }
+            const resp = await api.post(`/materials/import-jobs/${activeJob.id}/publish/`, {
+                approved_only: approvedOnly,
+            });
+            initialCount = resp.data?.published_count || targetQuestions.length;
+        }
+
+        const publishTargetId = activeBatch?.id || activeJob?.id;
+        const jobIdForFix = primaryJobId || activeJob?.id;
+        if (publishTargetId && jobIdForFix && targetQuestions.length > 0 && distinctSources.length > 0) {
+            try {
+                const logsPath = activeBatch
+                    ? `/materials/import-batches/${activeBatch.id}/audit-logs/`
+                    : `/materials/import-jobs/${activeJob!.id}/audit-logs/`;
+                const logsResp = await api.get(logsPath);
+                const allLogs: any[] = Array.isArray(logsResp.data) ? logsResp.data : (logsResp.data?.results || []);
+                const recentPublishLogs = allLogs
+                    .filter((l) => {
+                        if (l?.action !== 'PUBLISH_QUESTION' || !l?.details?.published_id) return false;
+                        const ts = l.created_at ? new Date(l.created_at).getTime() : publishStartedMs;
+                        return ts >= publishStartedMs - 15000;
+                    })
+                    .slice(0, targetQuestions.length)
+                    .reverse();
+
+                const matchedPairs: Array<{ q: any; desiredSource: string; publishedId: number; wasCreated: boolean }> = [];
+                if (recentPublishLogs.length === targetQuestions.length) {
+                    for (let i = 0; i < targetQuestions.length; i++) {
+                        const q = targetQuestions[i];
+                        const log = recentPublishLogs[i];
+                        const desired = getDesiredSource(q);
+                        if (desired && log?.details?.published_id) {
+                            matchedPairs.push({
+                                q,
+                                desiredSource: desired,
+                                publishedId: log.details.published_id,
+                                wasCreated: Boolean(log.details?.created),
+                            });
+                        }
+                    }
+                } else {
+                    const logQueueByRef = new Map<string, any[]>();
+                    for (const log of recentPublishLogs) {
+                        const ref = String(log.question_reference || '').trim().toUpperCase();
+                        if (!logQueueByRef.has(ref)) logQueueByRef.set(ref, []);
+                        logQueueByRef.get(ref)!.push(log);
+                    }
+                    for (const q of targetQuestions) {
+                        const qNum = String(q?.question_number || '').trim() || '1';
+                        const queue = logQueueByRef.get(`Q${qNum}`.toUpperCase());
+                        const log = queue?.shift();
+                        const desired = getDesiredSource(q);
+                        if (desired && log?.details?.published_id) {
+                            matchedPairs.push({
+                                q,
+                                desiredSource: desired,
+                                publishedId: log.details.published_id,
+                                wasCreated: Boolean(log.details?.created),
+                            });
+                        }
+                    }
+                }
+
+                if (matchedPairs.length > 0) {
+                    const batchFallback = String(activeBatch?.source || activeJob?.source || '').trim();
+                    const probe = matchedPairs.find((p) => p.desiredSource !== batchFallback) || matchedPairs[0];
+                    const probeResp = await api.get(`/materials/subjective-questions/${probe.publishedId}/`);
+                    const actualServerSource = String(probeResp.data?.source || '').trim();
+
+                    if (actualServerSource !== probe.desiredSource) {
+                        const mismatchedBySource = new Map<string, typeof matchedPairs>();
+                        for (const p of matchedPairs) {
+                            let curSrc = actualServerSource;
+                            if (distinctSources.length === 1 || p.desiredSource !== actualServerSource) {
+                                if (p.publishedId !== probe.publishedId && distinctSources.length > 1) {
+                                    try {
+                                        const checkR = await api.get(`/materials/subjective-questions/${p.publishedId}/`);
+                                        curSrc = String(checkR.data?.source || '').trim();
+                                    } catch {
+                                        curSrc = actualServerSource;
+                                    }
+                                }
+                                if (curSrc !== p.desiredSource) {
+                                    if (!mismatchedBySource.has(p.desiredSource)) mismatchedBySource.set(p.desiredSource, []);
+                                    mismatchedBySource.get(p.desiredSource)!.push(p);
+                                }
+                            }
+                        }
+
+                        if (mismatchedBySource.size > 0) {
+                            for (const [grpSource, grpPairs] of mismatchedBySource.entries()) {
+                                const qIdsInGroup = new Set(grpPairs.map((p) => p.q.question_id));
+                                for (const p of grpPairs) {
+                                    if (p.wasCreated) {
+                                        await api.delete(`/materials/subjective-questions/${p.publishedId}/`).catch(() => {});
+                                    }
+                                }
+                                const groupPayload = JSON.parse(JSON.stringify(payloadToSave));
+                                for (const sec of groupPayload.sections || []) {
+                                    for (const q of sec.questions || []) {
+                                        const match = qIdsInGroup.has(q.question_id);
+                                        q.is_approved = match;
+                                        if (Array.isArray(q.subquestions)) {
+                                            for (const sq of q.subquestions) sq.is_approved = match;
+                                        }
+                                    }
+                                }
+                                await api.patch(`/materials/import-jobs/${jobIdForFix}/`, { source: grpSource });
+                                await api.put(`/materials/import-jobs/${jobIdForFix}/payload/`, { payload: groupPayload });
+                                await api.post(`/materials/import-jobs/${jobIdForFix}/publish/`, { approved_only: true });
+                            }
+
+                            if (activeBatch) {
+                                await api.put(`/materials/import-batches/${activeBatch.id}/payload/`, { payload: payloadToSave });
+                                await api.patch(`/materials/import-batches/${activeBatch.id}/`, {
+                                    status: 'published',
+                                    published_questions_count: initialCount,
+                                    source: distinctSources[0],
+                                }).catch(() => {});
+                            }
+                            await api.patch(`/materials/import-jobs/${jobIdForFix}/`, {
+                                status: 'published',
+                                published_question_count: initialCount,
+                                source: distinctSources[0],
+                            }).catch(() => {});
+                        }
+                    }
+                }
+            } catch (syncErr) {
+                console.warn('Post-publish source verification skipped:', syncErr);
+            }
+        }
+
+        const updatedRecord = activeBatch
+            ? (await api.get(`/materials/import-batches/${activeBatch.id}/`)).data
+            : (await api.get(`/materials/import-jobs/${activeJob!.id}/`)).data;
+
+        return { publishedCount: initialCount, updatedRecord };
+    };
+
     // One-Click: Approve & Publish All Questions
     const handlePublishAll = async () => {
         if (!activeBatch && !activeJob) return;
@@ -3126,23 +3328,14 @@ export default function AdminAIQuestionImport() {
                 }
             }
 
-            // 2. Persist draft changes & trigger publish
+            // 2. Persist draft changes & trigger publish preserving per-question Excel SOURCE
+            const { publishedCount, updatedRecord } = await publishPayloadWithSourcePreservation(payloadToSave, false);
+            showToast(`🎉 ${publishedCount} questions successfully published to Question Bank!`);
+
             if (activeBatch) {
-                await api.put(`/materials/import-batches/${activeBatch.id}/payload/`, { payload: payloadToSave });
-                await api.post(`/materials/import-batches/${activeBatch.id}/approve/`, { approve_all: true });
-                const resp = await api.post(`/materials/import-batches/${activeBatch.id}/publish/`, { approved_only: false });
-                const count = resp.data.published_count || allQuestions.length;
-                showToast(`🎉 ${count} questions successfully published to Question Bank!`);
-                const updated = (await api.get(`/materials/import-batches/${activeBatch.id}/`)).data;
-                setActiveBatch(updated);
+                setActiveBatch(updatedRecord);
             } else if (activeJob) {
-                await api.put(`/materials/import-jobs/${activeJob.id}/payload/`, { payload: payloadToSave });
-                await api.post(`/materials/import-jobs/${activeJob.id}/approve/`, { approve_all: true });
-                const resp = await api.post(`/materials/import-jobs/${activeJob.id}/publish/`, { approved_only: false });
-                const count = resp.data.published_count || allQuestions.length;
-                showToast(`🎉 ${count} questions successfully published!`);
-                const updated = (await api.get(`/materials/import-jobs/${activeJob.id}/`)).data;
-                setActiveJob(updated);
+                setActiveJob(updatedRecord);
             }
 
             // 3. Update local state
@@ -3214,27 +3407,13 @@ export default function AdminAIQuestionImport() {
 
         setIsPublishing(true);
         try {
-            const payloadToSave = getWorkingPayload();
+            const payloadToSave = getWorkingPayload() || {};
+            const { publishedCount, updatedRecord } = await publishPayloadWithSourcePreservation(payloadToSave, true);
+            showToast(`🎉 ${publishedCount || approvedCount} questions successfully published to Question Bank!`);
             if (activeBatch) {
-                if (payloadToSave) {
-                    await api.put(`/materials/import-batches/${activeBatch.id}/payload/`, { payload: payloadToSave });
-                }
-                const resp = await api.post(`/materials/import-batches/${activeBatch.id}/publish/`, {
-                    approved_only: true
-                });
-                showToast(`🎉 ${resp.data.published_count || approvedCount} questions successfully published to Question Bank!`);
-                const updated = (await api.get(`/materials/import-batches/${activeBatch.id}/`)).data;
-                setActiveBatch(updated);
+                setActiveBatch(updatedRecord);
             } else if (activeJob) {
-                if (payloadToSave) {
-                    await api.put(`/materials/import-jobs/${activeJob.id}/payload/`, { payload: payloadToSave });
-                }
-                const resp = await api.post(`/materials/import-jobs/${activeJob.id}/publish/`, {
-                    approved_only: true
-                });
-                showToast(`🎉 ${resp.data.published_count || approvedCount} questions successfully published!`);
-                const updated = (await api.get(`/materials/import-jobs/${activeJob.id}/`)).data;
-                setActiveJob(updated);
+                setActiveJob(updatedRecord);
             }
             setTimeout(() => navigate('/admin/questions'), 1500);
         } catch (err: any) {
@@ -3886,17 +4065,37 @@ export default function AdminAIQuestionImport() {
 
                         <div className="ai-form-group">
                             <label className="ai-form-label">Question Paper Source</label>
-                            <select
-                                className="ai-form-select"
-                                value={source}
-                                onChange={(e) => setSource(e.target.value)}
-                            >
-                                <option value="Mock Test Paper – Series I">Mock Test Paper – Series I</option>
-                                <option value="Mock Test Paper – Series II">Mock Test Paper – Series II</option>
-                                <option value="Revision Test Paper (RTP)">Revision Test Paper (RTP)</option>
-                                <option value="Suggested Answers / Past Exam">Suggested Answers / Past Exam</option>
-                                <option value="Study Material Practice Question">Study Material Practice Question</option>
-                            </select>
+                            {uploadMode === 'excel' ? (
+                                <select
+                                    className="ai-form-select"
+                                    value={excelSource}
+                                    onChange={(e) => setExcelSource(e.target.value)}
+                                >
+                                    <option value="">Use Excel Row SOURCE Column (Recommended)</option>
+                                    <option value="PYQ">PYQ</option>
+                                    <option value="Suggested Answers">Suggested Answers</option>
+                                    <option value="RTP">RTP</option>
+                                    <option value="MTP-01">MTP-01</option>
+                                    <option value="MTP-02">MTP-02</option>
+                                    <option value="Mock Test Paper – Series I">Mock Test Paper – Series I</option>
+                                    <option value="Mock Test Paper – Series II">Mock Test Paper – Series II</option>
+                                    <option value="Revision Test Paper (RTP)">Revision Test Paper (RTP)</option>
+                                    <option value="Suggested Answers / Past Exam">Suggested Answers / Past Exam</option>
+                                    <option value="Study Material Practice Question">Study Material Practice Question</option>
+                                </select>
+                            ) : (
+                                <select
+                                    className="ai-form-select"
+                                    value={source}
+                                    onChange={(e) => setSource(e.target.value)}
+                                >
+                                    <option value="Mock Test Paper – Series I">Mock Test Paper – Series I</option>
+                                    <option value="Mock Test Paper – Series II">Mock Test Paper – Series II</option>
+                                    <option value="Revision Test Paper (RTP)">Revision Test Paper (RTP)</option>
+                                    <option value="Suggested Answers / Past Exam">Suggested Answers / Past Exam</option>
+                                    <option value="Study Material Practice Question">Study Material Practice Question</option>
+                                </select>
+                            )}
                         </div>
 
                         {/* Question Format Selector (MCQ Only / Which Type Selected) */}
@@ -4687,9 +4886,9 @@ export default function AdminAIQuestionImport() {
                                                         questionId: currentQuestion.question_id,
                                                         prefillQuestion: {
                                                             ...currentQuestion,
-                                                            source: activeJob?.source || activeBatch?.source || 'Mock Test Paper',
-                                                            year: activeJob?.exam_year || activeBatch?.exam_year || 2026,
-                                                            attempt: activeJob?.exam_session || activeBatch?.exam_session || 'MAY',
+                                                            source: currentQuestion.source || activeJob?.source || activeBatch?.source || 'Mock Test Paper',
+                                                            year: currentQuestion.year || activeJob?.exam_year || activeBatch?.exam_year || 2026,
+                                                            attempt: currentQuestion.attempt || activeJob?.exam_session || activeBatch?.exam_session || 'MAY',
                                                             paper_id: effectivePaperId,
                                                             level_id: effectiveLevelId,
                                                             suggested_chapter_id: currentQuestion.suggested_chapter_id,

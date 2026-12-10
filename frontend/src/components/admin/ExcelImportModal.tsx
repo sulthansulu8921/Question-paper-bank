@@ -156,7 +156,9 @@ export default function ExcelImportModal({ isOpen, onClose, onSuccess: _onSucces
             let hydratedTables = resData?.tables_count ?? resData?.table_count;
             if (resData?.success && resData?.batch_id) {
                 try {
-                    const hydration = await hydrateBatchPayloadFromExcelFile(String(resData.batch_id), selectedFile);
+                    const hydration = await hydrateBatchPayloadFromExcelFile(String(resData.batch_id), selectedFile, {
+                        overrideClassification: overrideExcelCols,
+                    });
                     if (hydration.totalTables > (hydratedTables || 0)) {
                         hydratedTables = hydration.totalTables;
                     }

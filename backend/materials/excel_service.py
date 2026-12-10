@@ -719,7 +719,7 @@ def parse_excel_file_to_rows(
         'paper': ['paper', 'exam_paper', 'subject', 'subject_name', 'paper_name', 'sub', 'course_subject'],
         'chapter': ['chapter', 'exam_chapter', 'unit', 'module', 'chapter_name', 'topic_chapter', 'lesson', 'ch'],
         'topic': ['topic', 'exam_topic', 'sub_topic', 'topic_name', 'concept', 'subtopic', 'section_name'],
-        'source': ['source', 'exam_source', 'origin', 'exam_type', 'material_type', 'source_type'],
+        'source': ['source', 'exam_source', 'origin', 'exam_type', 'material_type', 'source_type', 'question_source', 'paper_source'],
         'year': ['year', 'exam_year', 'session_year', 'yr'],
         'attempt': ['attempt', 'exam_attempt', 'month', 'session', 'exam_session', 'att'],
         'section': ['section', 'part', 'group_section', 'sec'],
@@ -837,7 +837,8 @@ def parse_excel_file_to_rows(
             paper = _pick_meta(get_val(r_vals, 'paper'), 'paper', 'Advanced Accounting')
             chapter = _pick_meta(get_val(r_vals, 'chapter'), 'chapter', 'General / Comprehensive')
             topic = _pick_meta(get_val(r_vals, 'topic'), 'topic', 'General Practice')
-            source = _pick_meta(get_val(r_vals, 'source'), 'source', 'PYQ')
+            raw_source = get_val(r_vals, 'source')
+            source = _pick_meta(raw_source, 'source', 'PYQ')
             year = _pick_meta(get_val(r_vals, 'year'), 'year', '2025')
 
             # Question Type normalization: MCQ or DESCRIPTIVE (or CASE_SCENARIO header)
@@ -914,6 +915,7 @@ def parse_excel_file_to_rows(
                 'chapter': chapter,
                 'topic': topic,
                 'source': source,
+                'has_explicit_source': bool(raw_source),
                 'year': year,
                 'attempt': attempt,
                 'section': section,
@@ -1562,7 +1564,7 @@ def import_excel_to_verification_batch(
                 'marks': sum(sq['marks'] for sq in subqs) or 2,
                 'difficulty': group[0]['difficulty'],
                 'status': group[0]['status'],
-                'source': first_r['source'],
+                'source': next((r['source'] for r in group if r.get('has_explicit_source') and r.get('source')), first_r['source']),
                 'year': first_r['year'],
                 'attempt': first_r['attempt'],
                 'section': first_r['section'] or 'Part I',
@@ -1661,7 +1663,7 @@ def import_excel_to_verification_batch(
                 'marks': sum(sq['marks'] for sq in subqs) or 10,
                 'difficulty': group[0]['difficulty'],
                 'status': group[0]['status'],
-                'source': first_r['source'],
+                'source': next((r['source'] for r in group if r.get('has_explicit_source') and r.get('source')), first_r['source']),
                 'year': first_r['year'],
                 'attempt': first_r['attempt'],
                 'section': first_r['section'] or 'Part II',
@@ -1780,7 +1782,13 @@ def import_excel_to_verification_batch(
         })
 
     total_detected = len(part1_questions) + len(part2_questions)
-    first_r = data_rows[0]
+    first_r = grouped_units[0][0] if (grouped_units and grouped_units[0]) else data_rows[0]
+    batch_source = (
+        resolved_defaults.get('source')
+        if str(resolved_defaults.get('override_classification') or '').lower() in ('true', '1', 'yes') and resolved_defaults.get('source')
+        else next((r['source'] for g in grouped_units for r in g if r.get('has_explicit_source') and r.get('source')), first_r['source'])
+    )
+    override_cls_flag = str(resolved_defaults.get('override_classification') or '').lower() in ('true', '1', 'yes')
     user_inst = getattr(user, 'institution', None) if user else None
     is_platform_wide = (user_inst is None or getattr(user, 'is_superuser', False))
 
@@ -1796,7 +1804,7 @@ def import_excel_to_verification_batch(
         topic=first_top,
         exam_session=first_r['attempt'],
         exam_year=int(first_r['year']) if str(first_r['year']).isdigit() else 2026,
-        source=first_r['source'],
+        source=batch_source,
         status='needs_review',
         stage_label='Excel questions loaded - Ready for review & publishing',
         progress_percent=100,
@@ -1805,7 +1813,12 @@ def import_excel_to_verification_batch(
         matched_answers_count=total_detected,
         tables_count=total_tables_count,
         mcqs_count=total_mcqs,
-        batch_payload={'sections': sections, 'target_question_type': target_model_type or 'ALL', 'source_format': 'EXCEL'}
+        batch_payload={
+            'sections': sections,
+            'target_question_type': target_model_type or 'ALL',
+            'source_format': 'EXCEL',
+            'override_classification': override_cls_flag,
+        }
     )
 
     job = QuestionImportJob.objects.create(
@@ -1823,9 +1836,14 @@ def import_excel_to_verification_batch(
         topic=first_top,
         exam_session=first_r['attempt'],
         exam_year=int(first_r['year']) if str(first_r['year']).isdigit() else 2026,
-        source=first_r['source'],
+        source=batch_source,
         question_pdf_filename=file_filename,
-        extracted_payload={'sections': sections, 'target_question_type': target_model_type or 'ALL', 'source_format': 'EXCEL'}
+        extracted_payload={
+            'sections': sections,
+            'target_question_type': target_model_type or 'ALL',
+            'source_format': 'EXCEL',
+            'override_classification': override_cls_flag,
+        }
     )
 
     try:
