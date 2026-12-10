@@ -245,7 +245,9 @@ export default function QuestionTable({
             if (filter === 'subjective') matchesType = q.question_type !== 'MCQ' && q.question_type !== 'CASE_SCENARIO';
 
             const searchStr = searchQuery.toLowerCase();
-            const matchesSearch = (q.topic_name || '').toLowerCase().includes(searchStr) ||
+            const matchesSearch = (q.icai_chapter_name || '').toLowerCase().includes(searchStr) ||
+                (q.chapter_name || '').toLowerCase().includes(searchStr) ||
+                (q.topic_name || '').toLowerCase().includes(searchStr) ||
                 (q.icai_topic_name || '').toLowerCase().includes(searchStr) ||
                 (q.source || '').toLowerCase().includes(searchStr) ||
                 (q.year || '').toLowerCase().includes(searchStr) ||
@@ -494,7 +496,7 @@ export default function QuestionTable({
                     <thead>
                         <tr className="bg-[var(--table-header)] text-white border-b border-white/10">
                             <th className="px-4 py-4 text-[11px] font-black uppercase tracking-widest border-r border-white/20 w-16 text-center">S.N.</th>
-                            <th className="px-6 py-4 text-[11px] font-black uppercase tracking-widest border-r border-white/20">TOPIC</th>
+                            <th className="px-6 py-4 text-[11px] font-black uppercase tracking-widest border-r border-white/20">CHAPTER</th>
                             <th className="px-6 py-4 text-[11px] font-black uppercase tracking-widest border-r border-white/20">SOURCE</th>
                             <th className="px-6 py-4 text-[11px] font-black uppercase tracking-widest border-r border-white/20">YEAR</th>
                             <th className="px-6 py-4 text-[11px] font-black uppercase tracking-widest border-r border-white/20">MONTH</th>
@@ -555,7 +557,7 @@ export default function QuestionTable({
                                     className={`group cursor-pointer transition-colors ${isActive ? 'bg-[var(--table-header)] text-white' : 'hover:bg-[var(--table-hover)]'}`}
                                 >
                                     <td className={`px-4 py-5 text-xs font-bold text-center border-r border-border ${isActive ? 'border-white/10' : ''}`}>{idx + 1}</td>
-                                    <td className={`px-6 py-5 text-xs font-black border-r border-border ${isActive ? 'border-white/10' : ''}`}>{(q as any).topic_name || (q as any).icai_topic_name || (q as any).chapter_name || '-'}</td>
+                                    <td className={`px-6 py-5 text-xs font-black border-r border-border ${isActive ? 'border-white/10' : ''}`}>{(q as any).icai_chapter_name || (q as any).chapter_name || (q as any).topic_name || (q as any).icai_topic_name || '-'}</td>
                                     <td className={`px-6 py-5 text-[11px] font-bold border-r border-border ${isActive ? 'border-white/10' : ''}`}>{q.source}</td>
                                     <td className={`px-6 py-5 text-[11px] font-bold border-r border-border ${isActive ? 'border-white/10' : ''}`}>{q.year}</td>
                                     <td className={`px-6 py-5 text-[11px] font-bold border-r border-border ${isActive ? 'border-white/10' : ''}`}>{(q as any).attempt || (q as any).month || '-'}</td>

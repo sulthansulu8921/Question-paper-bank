@@ -1353,7 +1353,7 @@ export default function DashboardHome() {
                                                 {idx + 1}
                                             </div>
                                             <div className="truncate max-w-[180px] md:max-w-xs">
-                                                <h4 className="font-black text-xs text-text-primary group-hover:text-primary transition-colors truncate">{q.topic_name || q.topic}</h4>
+                                                <h4 className="font-black text-xs text-text-primary group-hover:text-primary transition-colors truncate">{q.icai_chapter_name || q.chapter_name || q.topic_name || q.icai_topic_name || q.topic}</h4>
                                                 <p className="text-[9px] text-text-muted font-black uppercase tracking-wider mt-0.5">{q.source} · Q{q.q_no || q.qNo}</p>
                                             </div>
                                         </div>
