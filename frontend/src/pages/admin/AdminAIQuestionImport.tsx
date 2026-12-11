@@ -17,7 +17,10 @@ import {
     parseExcelOrCsvRowsClient,
     applyParsedExcelTablesToPayload,
     findMasterLevelMatch,
-    findMasterPaperMatch
+    findMasterPaperMatch,
+    normalizePayloadTablesInPlace,
+    splitTextAndTablesClient,
+    countPayloadTables
 } from '@/utils/excelTableParser';
 import '@/styles/admin/AIQuestionImport.css';
 
@@ -84,49 +87,17 @@ const parseBracketTablesFromText = (
     existingRaw?: any
 ): { cleanText: string; tables: AccountingTable[]; addedCount: number; error?: string } => {
     const existing = normalizeTablesList(existingRaw);
-    if (!text || !/\[TABLE\]/i.test(text) || !/\[\/TABLE\]/i.test(text)) {
-        return { cleanText: text || '', tables: existing, addedCount: 0 };
+    if (!text) {
+        return { cleanText: '', tables: existing, addedCount: 0 };
     }
-
-    const newTables: AccountingTable[] = [];
-    let nextIdx = existing.length;
-    let errMsg: string | undefined;
-
-    const cleanText = text.replace(/\[TABLE\]([\s\S]*?)\[\/TABLE\]/gi, (_match, inner) => {
-        const lines = String(inner || '')
-            .split(/\r?\n/)
-            .map((ln) => ln.trim())
-            .filter(Boolean);
-        if (lines.length === 0) {
-            return '';
-        }
-        const grid = lines.map((ln) => ln.split('|').map((c) => c.trim()));
-        const headers = grid[0];
-        if (!headers || headers.length === 0) {
-            errMsg = 'Table header row cannot be empty.';
-            return _match;
-        }
-        const rows = grid.slice(1).map((r) => {
-            if (r.length === headers.length) return r;
-            if (r.length < headers.length) {
-                return [...r, ...Array(headers.length - r.length).fill('')];
-            }
-            return [...r.slice(0, headers.length - 1), r.slice(headers.length - 1).join(' | ')];
-        });
-        nextIdx += 1;
-        newTables.push({
-            type: 'cursor',
-            headers,
-            rows,
-        });
-        return `[TABLE-${nextIdx}]`;
-    });
-
+    const { cleanText, tables: parsed } = splitTextAndTablesClient(text, existing.length);
+    if (parsed.length === 0) {
+        return { cleanText: text, tables: existing, addedCount: 0 };
+    }
     return {
-        cleanText: cleanText.trim(),
-        tables: [...existing, ...newTables],
-        addedCount: newTables.length,
-        error: errMsg,
+        cleanText,
+        tables: [...existing, ...parsed],
+        addedCount: parsed.length,
     };
 };
 
@@ -255,17 +226,34 @@ const getQuestionStemAndPost = (q: any) => {
 function InlineTablePreview({
     text,
     tableData,
+    fallbackTableData,
     title = 'Formatted Preview (Student View)',
     accent = '#4f46e5',
 }: {
     text: string;
     tableData: any;
+    fallbackTableData?: any;
     title?: string;
     accent?: string;
 }) {
-    const tables = normalizeTablesList(tableData);
+    const primaryTables = normalizeTablesList(tableData);
+    const fallbackTables = normalizeTablesList(fallbackTableData);
+    const tables = primaryTables;
     const hasPlaceholder = /\[TABLE(?:[_-]\d+)?\]/i.test(text || '');
     const [expanded, setExpanded] = useState(true);
+
+    const matchedCount = useMemo(() => {
+        if (tables.length > 0) return tables.length;
+        if (!hasPlaceholder || fallbackTables.length === 0) return 0;
+        const matches = [...String(text || '').matchAll(/\[TABLE(?:[_-](\d+))?\]/gi)];
+        let cnt = 0;
+        let sIdx = 0;
+        for (const m of matches) {
+            const idx = m[1] ? parseInt(m[1], 10) - 1 : sIdx++;
+            if (fallbackTables[idx]) cnt++;
+        }
+        return cnt;
+    }, [tables.length, hasPlaceholder, fallbackTables, text]);
 
     if (tables.length === 0 && !hasPlaceholder) return null;
 
@@ -329,20 +317,24 @@ function InlineTablePreview({
 
         const parts = text.split(/(\[TABLE(?:[_-]\d+)?\])/gi);
         let seqIdx = 0;
-        const usedIndices = new Set<number>();
+        const usedPrimaryIndices = new Set<number>();
 
         const rendered = parts.map((part, pIdx) => {
             if (/^\[TABLE(?:[_-]\d+)?\]$/i.test(part)) {
                 const numMatch = part.match(/\d+/);
                 const idx = numMatch ? parseInt(numMatch[0], 10) - 1 : seqIdx++;
-                const t = tables[idx];
-                if (t) {
-                    usedIndices.add(idx);
-                    return renderTableBlock(t, `inline-${pIdx}`, `Table #${idx + 1} (${part})`);
+                const primaryT = tables[idx];
+                if (primaryT) {
+                    usedPrimaryIndices.add(idx);
+                    return renderTableBlock(primaryT, `inline-${pIdx}`, `Table #${idx + 1} (${part})`);
+                }
+                const fallbackT = fallbackTables[idx];
+                if (fallbackT) {
+                    return renderTableBlock(fallbackT, `fallback-${pIdx}`, `Referenced Table #${idx + 1} (${part})`);
                 }
                 return (
-                    <span key={`missing-${pIdx}`} style={{ display: 'inline-block', padding: '0.15rem 0.45rem', background: '#fef3c7', color: '#92400e', borderRadius: '4px', fontSize: '0.72rem', fontWeight: 700 }}>
-                        {part} (Missing table data)
+                    <span key={`ref-${pIdx}`} style={{ display: 'inline-block', padding: '0.1rem 0.4rem', background: '#f1f5f9', color: '#475569', border: '1px solid #cbd5e1', borderRadius: '4px', fontSize: '0.72rem', fontWeight: 600 }}>
+                        {part}
                     </span>
                 );
             }
@@ -351,7 +343,7 @@ function InlineTablePreview({
 
         const leftoverTables = tables
             .map((t, idx) => ({ t, idx }))
-            .filter(({ idx }) => !usedIndices.has(idx));
+            .filter(({ idx }) => !usedPrimaryIndices.has(idx));
 
         return (
             <>
@@ -379,9 +371,9 @@ function InlineTablePreview({
                 <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', fontSize: '0.76rem', fontWeight: 800, color: accent }}>
                     <Eye size={14} />
                     <span>{title}</span>
-                    {tables.length > 0 && (
+                    {matchedCount > 0 && (
                         <span style={{ fontSize: '0.68rem', background: '#ffffff', border: `1px solid ${accent}33`, padding: '0.05rem 0.45rem', borderRadius: '9999px' }}>
-                            {tables.length} {tables.length === 1 ? 'Table' : 'Tables'} Rendered
+                            {matchedCount} {matchedCount === 1 ? 'Table' : 'Tables'} Rendered
                         </span>
                     )}
                 </div>
@@ -398,7 +390,7 @@ function InlineTablePreview({
     );
 }
 
-// Helper: Instant banner when user types or pastes [TABLE]...[/TABLE] syntax in any textarea
+// Helper: Instant banner when user types or pastes [TABLE]...[/TABLE], HTML, or Markdown pipe table syntax in any textarea
 function BracketTableConvertBanner({
     text,
     onConvert,
@@ -406,8 +398,9 @@ function BracketTableConvertBanner({
     text: string;
     onConvert: () => void;
 }) {
-    if (!text || !/\[TABLE\][\s\S]*?\[\/TABLE\]/i.test(text)) return null;
-    const matches = text.match(/\[TABLE\][\s\S]*?\[\/TABLE\]/gi) || [];
+    if (!text) return null;
+    const { tables } = splitTextAndTablesClient(text);
+    if (tables.length === 0) return null;
     return (
         <div style={{
             marginTop: '0.4rem',
@@ -422,7 +415,7 @@ function BracketTableConvertBanner({
             gap: '0.5rem',
         }}>
             <span style={{ fontSize: '0.78rem', fontWeight: 700, color: '#3730a3' }}>
-                ✨ Detected {matches.length} inline <code>[TABLE]...[/TABLE]</code> block{matches.length > 1 ? 's' : ''} in text
+                ✨ Detected {tables.length} inline table{tables.length > 1 ? 's' : ''} ready to extract
             </span>
             <button
                 type="button"
@@ -438,7 +431,7 @@ function BracketTableConvertBanner({
                     cursor: 'pointer',
                 }}
             >
-                Convert to Editable Table{matches.length > 1 ? 's' : ''} →
+                Convert to Editable Table{tables.length > 1 ? 's' : ''} →
             </button>
         </div>
     );
@@ -1465,6 +1458,7 @@ export default function AdminAIQuestionImport() {
                             } catch {}
                         }
                         if (payload?.sections) {
+                            payload = normalizePayloadTablesInPlace(payload).payload;
                             const restoredQs: any[] = [];
                             for (const sec of payload.sections) {
                                 for (const q of sec?.questions || []) {
@@ -1538,6 +1532,9 @@ export default function AdminAIQuestionImport() {
                     } else if (targetJobId) {
                         const res = await api.get(`/materials/import-jobs/${targetJobId}/`);
                         const job = res.data;
+                        if (job?.extracted_payload?.sections) {
+                            job.extracted_payload = normalizePayloadTablesInPlace(job.extracted_payload).payload;
+                        }
                         setActiveJob(job);
                         setViewMode('workspace');
                         const firstQId = selectedQId || job?.extracted_payload?.sections?.[0]?.questions?.[0]?.question_id;
@@ -1936,6 +1933,7 @@ export default function AdminAIQuestionImport() {
                         }
                     } catch {}
                 }
+                let shouldPersistClientPayload = false;
                 if (excelFile && payload?.sections) {
                     try {
                         const parsedRows = await parseExcelOrCsvRowsClient(excelFile);
@@ -1946,6 +1944,7 @@ export default function AdminAIQuestionImport() {
                                 papers: allMasterPapers,
                             });
                             payload = applied.updatedPayload;
+                            if (applied.hydratedCount > 0) shouldPersistClientPayload = true;
                             if (applied.totalTables > tblCount) {
                                 tblCount = applied.totalTables;
                             }
@@ -1953,6 +1952,16 @@ export default function AdminAIQuestionImport() {
                     } catch {
                         // Ignore client safeguard failure
                     }
+                }
+                if (payload?.sections) {
+                    const normRes = normalizePayloadTablesInPlace(payload);
+                    payload = normRes.payload;
+                    if (normRes.modified) shouldPersistClientPayload = true;
+                    const counted = countPayloadTables(payload);
+                    if (counted > tblCount) tblCount = counted;
+                }
+                if (shouldPersistClientPayload) {
+                    await api.put(`/materials/import-batches/${batchId}/payload/`, { payload }).catch(() => {});
                 }
 
                 // Sync batch/job metadata from parsed Excel questions so UI & publish never revert to CA Intermediate defaults
@@ -2408,35 +2417,49 @@ export default function AdminAIQuestionImport() {
     }, [activeBatch, activeJob]);
 
     const missingTablesTotal = useMemo(() => {
-        const countMissing = (text: any, rawTables: any): number => {
+        const countMissing = (text: any, rawTables: any, ...fallbackSources: any[]): number => {
             const str = String(text || '');
             if (!str) return 0;
             const matches = [...str.matchAll(/\[TABLE(?:[_-](\d+))?\]/gi)];
             if (matches.length === 0) return 0;
             const tbls = normalizeTablesList(rawTables);
+            const fallbackLists = fallbackSources.map((s) => normalizeTablesList(s)).filter((l) => l.length > 0);
             let missing = 0;
             let seqIdx = 0;
             for (const m of matches) {
                 const idx = m[1] ? parseInt(m[1], 10) - 1 : seqIdx++;
-                if (!tbls[idx]) missing += 1;
+                if (!tbls[idx] && !fallbackLists.some((fb) => Boolean(fb[idx]))) {
+                    missing += 1;
+                }
             }
             return missing;
         };
 
         let missing = 0;
         for (const q of allQuestions) {
+            const scenTables = q.scenario_table_data || q.structured_table || q.table_data;
             missing += countMissing(q.case_scenario_passage, q.scenario_table_data || q.structured_table || q.table_data);
             const subqs = q.subquestions || q.sub_questions || [];
             if (subqs.length > 0) {
                 for (const sq of subqs) {
-                    missing += countMissing(sq.question_text || sq.sub_text, sq.structured_table || sq.table_data);
-                    const sqAns = sq.matched_answer || sq.official_answer || {};
-                    missing += countMissing(sqAns.solution_text || sqAns.answer_text, sqAns.structured_table || sqAns.answer_table_data);
+                    const sqTbls = sq.structured_table || sq.table_data;
+                    missing += countMissing(sq.question_text || sq.sub_text, sqTbls, scenTables);
+                    const sqMatched = sq.matched_answer || {};
+                    const sqOfficial = sq.official_answer || {};
+                    const sqAnsText = sqMatched.solution_text || sqMatched.answer_text || sqOfficial.solution_text || sqOfficial.answer_text;
+                    const sqAnsTbls = sqMatched.structured_table || sqMatched.answer_table_data || sqMatched.table_data;
+                    const sqOffTbls = sqOfficial.structured_table || sqOfficial.answer_table_data || sqOfficial.table_data;
+                    missing += countMissing(sqAnsText, sqAnsTbls, sqOffTbls, sqTbls, scenTables);
                 }
             } else {
-                missing += countMissing(q.question_text, q.structured_table || q.table_data);
-                const qAns = q.matched_answer || q.official_answer || {};
-                missing += countMissing(qAns.solution_text || qAns.answer_text, qAns.structured_table || qAns.answer_table_data);
+                const qTbls = q.structured_table || q.table_data;
+                missing += countMissing(q.question_text, qTbls, q.scenario_table_data);
+                const qMatched = q.matched_answer || {};
+                const qOfficial = q.official_answer || {};
+                const qAnsText = qMatched.solution_text || qMatched.answer_text || qOfficial.solution_text || qOfficial.answer_text;
+                const qAnsTbls = qMatched.structured_table || qMatched.answer_table_data || qMatched.table_data;
+                const qOffTbls = qOfficial.structured_table || qOfficial.answer_table_data || qOfficial.table_data;
+                missing += countMissing(qAnsText, qAnsTbls, qOffTbls, qTbls, q.scenario_table_data);
             }
         }
         return missing;
@@ -4579,34 +4602,6 @@ export default function AdminAIQuestionImport() {
                                     <span>Tables: <strong>{totalTablesCount}</strong></span>
                                 </div>
                             )}
-                            {missingTablesTotal > 0 && (
-                                <button
-                                    type="button"
-                                    onClick={() => handleRepairMissingTablesFromFile(null)}
-                                    disabled={isRepairingTables}
-                                    title="Restore missing [TABLE-N] data directly from your Excel or CSV file"
-                                    style={{
-                                        display: 'inline-flex',
-                                        alignItems: 'center',
-                                        gap: '0.35rem',
-                                        padding: '0.32rem 0.65rem',
-                                        borderRadius: '8px',
-                                        border: '1px solid #f59e0b',
-                                        background: '#fffbeb',
-                                        color: '#b45309',
-                                        fontSize: '0.78rem',
-                                        fontWeight: 700,
-                                        cursor: isRepairingTables ? 'wait' : 'pointer'
-                                    }}
-                                >
-                                    <AlertCircle size={14} color="#d97706" />
-                                    <span>
-                                        {isRepairingTables
-                                            ? 'Restoring Tables...'
-                                            : `Restore ${missingTablesTotal} Missing Table${missingTablesTotal > 1 ? 's' : ''} (.xlsx/.csv)`}
-                                    </span>
-                                </button>
-                            )}
                             <input
                                 ref={repairTablesInputRef}
                                 type="file"
@@ -4676,6 +4671,19 @@ export default function AdminAIQuestionImport() {
                                 <Save size={15} />
                                 <span>{isSavingDraft ? 'Saving...' : 'Save Draft'}</span>
                             </button>
+
+                            {isExcelBatch && missingTablesTotal > 0 && (
+                                <button
+                                    type="button"
+                                    className="ai-btn-secondary"
+                                    onClick={() => handleRepairMissingTablesFromFile(null)}
+                                    disabled={isRepairingTables}
+                                    title="Re-sync table data directly from your Excel or CSV file"
+                                >
+                                    <RefreshCw size={15} className={isRepairingTables ? 'spin' : ''} />
+                                    <span>{isRepairingTables ? 'Syncing...' : 'Sync Excel'}</span>
+                                </button>
+                            )}
 
                             <button
                                 className="ai-btn-secondary"
@@ -6111,6 +6119,7 @@ export default function AdminAIQuestionImport() {
                                                                     <InlineTablePreview
                                                                         text={sq.question_text || sq.sub_text || ''}
                                                                         tableData={sq.structured_table || sq.table_data}
+                                                                        fallbackTableData={currentQuestion.scenario_table_data || currentQuestion.structured_table || currentQuestion.table_data}
                                                                         title={`Sub-Question ${sqIdentifier} Preview (Student View)`}
                                                                         accent="#4f46e5"
                                                                     />
@@ -6257,7 +6266,8 @@ export default function AdminAIQuestionImport() {
                                                                         />
                                                                         <InlineTablePreview
                                                                             text={sq.matched_answer?.solution_text || sq.matched_answer?.answer_text || ''}
-                                                                            tableData={sq.matched_answer?.structured_table || sq.matched_answer?.answer_table_data}
+                                                                            tableData={sq.matched_answer?.structured_table || sq.matched_answer?.answer_table_data || sq.matched_answer?.table_data}
+                                                                            fallbackTableData={hasValidTables(sq.official_answer?.structured_table || sq.official_answer?.answer_table_data) ? (sq.official_answer?.structured_table || sq.official_answer?.answer_table_data) : (hasValidTables(sq.structured_table || sq.table_data) ? (sq.structured_table || sq.table_data) : (currentQuestion.scenario_table_data || currentQuestion.structured_table || currentQuestion.table_data))}
                                                                             title={`Suggested Answer ${sqIdentifier} Preview (Student View)`}
                                                                             accent="#15803d"
                                                                         />
@@ -6470,6 +6480,7 @@ export default function AdminAIQuestionImport() {
                                                                 <InlineTablePreview
                                                                     text={previewText}
                                                                     tableData={currentQuestion.structured_table || currentQuestion.table_data}
+                                                                    fallbackTableData={currentQuestion.scenario_table_data}
                                                                     title="Question Formatted Preview (Student View)"
                                                                     accent="#4f46e5"
                                                                 />
@@ -6672,7 +6683,8 @@ export default function AdminAIQuestionImport() {
                                                             />
                                                             <InlineTablePreview
                                                                 text={currentQuestion.matched_answer?.solution_text || currentQuestion.matched_answer?.answer_text || ''}
-                                                                tableData={currentQuestion.matched_answer?.structured_table || currentQuestion.matched_answer?.answer_table_data}
+                                                                tableData={currentQuestion.matched_answer?.structured_table || currentQuestion.matched_answer?.answer_table_data || currentQuestion.matched_answer?.table_data}
+                                                                fallbackTableData={currentQuestion.official_answer?.structured_table || currentQuestion.official_answer?.answer_table_data || currentQuestion.structured_table || currentQuestion.table_data || currentQuestion.scenario_table_data}
                                                                 title={`Question ${currentQuestion.question_number} Solution Preview (Student View)`}
                                                                 accent="#15803d"
                                                             />
@@ -6878,7 +6890,8 @@ export default function AdminAIQuestionImport() {
                                                         />
                                                         <InlineTablePreview
                                                             text={activeAns.solution_text || activeAns.answer_text || ''}
-                                                            tableData={activeAns.structured_table || activeAns.answer_table_data}
+                                                            tableData={activeAns.structured_table || activeAns.answer_table_data || activeAns.table_data}
+                                                            fallbackTableData={(isSingleSub && hasValidTables(currentSubQuestion?.structured_table || currentSubQuestion?.table_data)) ? (currentSubQuestion?.structured_table || currentSubQuestion?.table_data) : (currentQuestion.scenario_table_data || currentQuestion.structured_table || currentQuestion.table_data)}
                                                             title={isSingleSub ? `Sub-Question ${currentSubIdentifier} Solution Preview` : 'Official Solution Preview (Student View)'}
                                                             accent="#10b981"
                                                         />
@@ -6981,7 +6994,8 @@ export default function AdminAIQuestionImport() {
                                                                         />
                                                                         <InlineTablePreview
                                                                             text={sqAns.solution_text || sqAns.answer_text || ''}
-                                                                            tableData={sqAns.structured_table || sqAns.answer_table_data}
+                                                                            tableData={sqAns.structured_table || sqAns.answer_table_data || sqAns.table_data}
+                                                                            fallbackTableData={hasValidTables(sq.structured_table || sq.table_data) ? (sq.structured_table || sq.table_data) : (currentQuestion.scenario_table_data || currentQuestion.structured_table || currentQuestion.table_data)}
                                                                             title={`Part ${sqId} Solution Preview`}
                                                                             accent="#15803d"
                                                                         />
@@ -7078,36 +7092,6 @@ export default function AdminAIQuestionImport() {
                                     <span>
                                         📊 Tables: <strong>{totalTablesCount}</strong>
                                     </span>
-                                </>
-                            )}
-                            {missingTablesTotal > 0 && (
-                                <>
-                                    <span>•</span>
-                                    <button
-                                        type="button"
-                                        onClick={() => handleRepairMissingTablesFromFile(null)}
-                                        disabled={isRepairingTables}
-                                        style={{
-                                            display: 'inline-flex',
-                                            alignItems: 'center',
-                                            gap: '0.3rem',
-                                            padding: '0.2rem 0.55rem',
-                                            borderRadius: '6px',
-                                            border: '1px solid #f59e0b',
-                                            background: '#fef3c7',
-                                            color: '#92400e',
-                                            fontSize: '0.75rem',
-                                            fontWeight: 700,
-                                            cursor: isRepairingTables ? 'wait' : 'pointer'
-                                        }}
-                                    >
-                                        <AlertCircle size={13} color="#b45309" />
-                                        <span>
-                                            {isRepairingTables
-                                                ? 'Restoring...'
-                                                : `Restore ${missingTablesTotal} Missing Table${missingTablesTotal > 1 ? 's' : ''}`}
-                                        </span>
-                                    </button>
                                 </>
                             )}
                         </div>
@@ -7261,6 +7245,10 @@ export default function AdminAIQuestionImport() {
                                                                             }
                                                                         } catch {}
                                                                     }
+                                                                    if (payload?.sections) {
+                                                                        payload = normalizePayloadTablesInPlace(payload).payload;
+                                                                    }
+                                                                    fullBatch.batch_payload = payload;
                                                                     fullBatch.extracted_payload = payload;
                                                                     setActiveBatch(fullBatch);
                                                                     if (targetJob) {

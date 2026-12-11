@@ -90,34 +90,127 @@ const COLUMN_ALIASES: Record<string, string[]> = {
     is_important: ['is_important', 'important', 'imp', 'starred', 'priority'],
 };
 
-export function splitTextAndTablesClient(rawText: string): { cleanText: string; tables: ParsedAccountingTable[] } {
-    const raw = (rawText || '').trim();
-    if (!raw || !/\[\/TABLE\]/i.test(raw)) {
-        return { cleanText: raw, tables: [] };
+function parsePipeLinesToTableClient(rawLines: string[]): ParsedAccountingTable | null {
+    const cleanedLines: string[] = [];
+    for (const ln of rawLines) {
+        let s = ln.trim();
+        if (!s) continue;
+        if (s.startsWith('|') && s.endsWith('|') && (s.match(/\|/g) || []).length >= 2) {
+            s = s.slice(1, -1).trim();
+        }
+        const cellsCheck = s.split('|').map((c) => c.trim());
+        const hasDash = cellsCheck.some((c) => c.length > 0);
+        const allSep = hasDash && cellsCheck.every((c) => c === '' || /^:?-{2,}:?$/.test(c));
+        if (allSep) continue;
+        cleanedLines.push(s);
     }
+
+    if (cleanedLines.length === 0) return null;
+    const grid = cleanedLines.map((ln) => ln.split('|').map((c) => c.trim()));
+    const headers = grid[0] || [];
+    if (headers.length === 0) return null;
+
+    const rows = grid.slice(1).map((r) => {
+        if (r.length === headers.length) return r;
+        if (r.length < headers.length) {
+            return [...r, ...Array(headers.length - r.length).fill('')];
+        }
+        return [...r.slice(0, headers.length - 1), r.slice(headers.length - 1).join(' | ')];
+    });
+    return {
+        type: 'cursor',
+        headers,
+        rows,
+    };
+}
+
+function htmlTableToBracketBlockClient(htmlTable: string): string {
+    const rowsOut: string[] = [];
+    const trRegex = /<tr\b[^>]*>([\s\S]*?)<\/tr>/gi;
+    let trMatch: RegExpExecArray | null;
+    while ((trMatch = trRegex.exec(htmlTable)) !== null) {
+        const cells: string[] = [];
+        const cellRegex = /<t[hd]\b[^>]*>([\s\S]*?)<\/t[hd]>/gi;
+        let cellMatch: RegExpExecArray | null;
+        while ((cellMatch = cellRegex.exec(trMatch[1])) !== null) {
+            const txt = decodeXmlEntities(cellMatch[1].replace(/<[^>]+>/g, ' '))
+                .replace(/\s+/g, ' ')
+                .trim()
+                .replace(/\|/g, '/');
+            cells.push(txt);
+        }
+        if (cells.length > 0) rowsOut.push(cells.join(' | '));
+    }
+    if (rowsOut.length === 0) return '';
+    return `\n[TABLE]\n${rowsOut.join('\n')}\n[/TABLE]\n`;
+}
+
+export function splitTextAndTablesClient(rawText: string, startOffset = 0): { cleanText: string; tables: ParsedAccountingTable[] } {
+    let working = (rawText || '').trim();
+    if (!working) {
+        return { cleanText: '', tables: [] };
+    }
+
+    // 1. Convert inline HTML <table> blocks
+    if (/<table\b/i.test(working)) {
+        working = working.replace(/<table\b[^>]*>[\s\S]*?<\/table>/gi, (m) => htmlTableToBracketBlockClient(m));
+    }
+
+    // 2. Normalize closed [ TABLE ]...[/ TABLE(S) ] and symmetric [TABLE-N]...[/TABLE-N]
+    working = working.replace(/\[\s*TABLE\s*\]([\s\S]*?)\[\s*\/\s*TABLES?\s*\]/gi, (_m, inner) => `[TABLE]${inner}[/TABLE]`);
+    working = working.replace(/\[\s*TABLE([_-]\d+)\s*\]([\s\S]*?)\[\s*\/\s*TABLE\1\s*\]/gi, (_m, _num, inner) => `[TABLE]${inner}[/TABLE]`);
+
+    // 3. Close unclosed [TABLE] followed by pipe-delimited lines outside closed blocks
+    if (/\[\s*TABLE\b/i.test(working)) {
+        const parts = working.split(/(\[TABLE\][\s\S]*?\[\/TABLE\])/gi);
+        working = parts
+            .map((part) => {
+                if (/^\[TABLE\][\s\S]*\[\/TABLE\]$/i.test(part)) return part;
+                return part.replace(/\[\s*TABLE\s*\]([\s\S]*)$/i, (full, tail) => {
+                    const pipeLines: string[] = [];
+                    const restLines: string[] = [];
+                    let collecting = true;
+                    for (const ln of String(tail || '').split(/\r?\n/)) {
+                        if (collecting && ln.includes('|') && ln.trim()) {
+                            pipeLines.push(ln);
+                        } else if (collecting && !ln.trim() && pipeLines.length === 0) {
+                            continue;
+                        } else {
+                            collecting = false;
+                            restLines.push(ln);
+                        }
+                    }
+                    if (pipeLines.length === 0) return full;
+                    return `[TABLE]\n${pipeLines.join('\n')}\n[/TABLE]${restLines.length > 0 ? `\n${restLines.join('\n')}` : ''}`;
+                });
+            })
+            .join('');
+    }
+
+    // 4. Convert standalone Markdown pipe tables (with explicit --- separator line) outside [TABLE] blocks
+    const mdParts = working.split(/(\[TABLE\][\s\S]*?\[\/TABLE\])/gi);
+    const mdPattern = /(^[^\n]*\|[^\n]*\r?\n\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?\s*(?:\r?\n[^\n]*\|[^\n]*)+)/gm;
+    working = mdParts
+        .map((part) => {
+            if (/^\[TABLE\][\s\S]*\[\/TABLE\]$/i.test(part)) return part;
+            return part.replace(mdPattern, (m) => `\n[TABLE]\n${m.trim()}\n[/TABLE]\n`);
+        })
+        .join('');
+
+    if (!/\[\/TABLE\]/i.test(working)) {
+        return { cleanText: working.trim(), tables: [] };
+    }
+
     const tables: ParsedAccountingTable[] = [];
-    const cleanText = raw.replace(/\[TABLE\]([\s\S]*?)\[\/TABLE\]/gi, (_match, block) => {
+    const cleanText = working.replace(/\[TABLE\]([\s\S]*?)\[\/TABLE\]/gi, (_match, block) => {
         const lines = String(block || '')
             .split(/\r?\n/)
             .map((ln) => ln.trim())
             .filter(Boolean);
-        if (lines.length === 0) return '';
-        const grid = lines.map((ln) => ln.split('|').map((c) => c.trim()));
-        const headers = grid[0] || [];
-        if (headers.length === 0) return '';
-        const rows = grid.slice(1).map((r) => {
-            if (r.length === headers.length) return r;
-            if (r.length < headers.length) {
-                return [...r, ...Array(headers.length - r.length).fill('')];
-            }
-            return [...r.slice(0, headers.length - 1), r.slice(headers.length - 1).join(' | ')];
-        });
-        tables.push({
-            type: 'cursor',
-            headers,
-            rows,
-        });
-        return `[TABLE-${tables.length}]`;
+        const parsedTbl = parsePipeLinesToTableClient(lines);
+        if (!parsedTbl) return '';
+        tables.push(parsedTbl);
+        return `[TABLE-${startOffset + tables.length}]`;
     });
     return { cleanText: cleanText.trim(), tables };
 }
@@ -257,10 +350,11 @@ function colLettersToIndex(cellRef: string): number {
 }
 
 function extractXmlTagTexts(xmlSnippet: string): string {
+    const cleaned = String(xmlSnippet || '').replace(/<rPh\b[\s\S]*?<\/rPh>/gi, '');
     const parts: string[] = [];
-    const tRegex = /<t(?:\s[^>]*)?>([\s\S]*?)<\/t>/gi;
+    const tRegex = /<t(?:\s+[^>]*)?(?<!\/)>([\s\S]*?)<\/t>/gi;
     let m: RegExpExecArray | null;
-    while ((m = tRegex.exec(xmlSnippet)) !== null) {
+    while ((m = tRegex.exec(cleaned)) !== null) {
         parts.push(decodeXmlEntities(m[1]));
     }
     return parts.join('');
@@ -278,65 +372,82 @@ function parseSharedStringsXml(xml: string): string[] {
 
 function parseWorksheetXml(xml: string, sharedStrings: string[]): string[][] {
     const matrix: string[][] = [];
-    const rowRegex = /<row(?:\s[^>]*)?>([\s\S]*?)<\/row>/gi;
+    const rowRegex = /<row\b([^>]*?)(?:\/>|>([\s\S]*?)<\/row>)/gi;
     let rMatch: RegExpExecArray | null;
+    let fallbackRowNum = 1;
 
     while ((rMatch = rowRegex.exec(xml)) !== null) {
-        const rowBody = rMatch[1];
+        const rowAttrs = rMatch[1] || '';
+        const rowBody = rMatch[2] || '';
+        const rNumMatch = rowAttrs.match(/\br="(\d+)"/i);
+        const rowNum = rNumMatch ? parseInt(rNumMatch[1], 10) : fallbackRowNum;
+        fallbackRowNum = rowNum + 1;
+
+        while (matrix.length < rowNum - 1) {
+            matrix.push([]);
+        }
+
         const rowArr: string[] = [];
         let fallbackCol = 0;
 
-        const cellRegex = /<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/gi;
-        let cMatch: RegExpExecArray | null;
-        while ((cMatch = cellRegex.exec(rowBody)) !== null) {
-            const attrs = cMatch[1] || '';
-            const inner = cMatch[2] || '';
+        if (rowBody) {
+            const cellRegex = /<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/gi;
+            let cMatch: RegExpExecArray | null;
+            while ((cMatch = cellRegex.exec(rowBody)) !== null) {
+                const attrs = cMatch[1] || '';
+                const inner = cMatch[2] || '';
 
-            const rAttr = attrs.match(/\br="([^"]+)"/i);
-            const tAttr = attrs.match(/\bt="([^"]+)"/i);
-            const colIdx = rAttr ? colLettersToIndex(rAttr[1]) : fallbackCol;
-            const resolvedCol = colIdx >= 0 ? colIdx : fallbackCol;
-            fallbackCol = resolvedCol + 1;
+                const rAttr = attrs.match(/\br="([^"]+)"/i);
+                const tAttr = attrs.match(/\bt="([^"]+)"/i);
+                const colIdx = rAttr ? colLettersToIndex(rAttr[1]) : fallbackCol;
+                const resolvedCol = colIdx >= 0 ? colIdx : fallbackCol;
+                fallbackCol = resolvedCol + 1;
 
-            const cellType = (tAttr ? tAttr[1] : '').toLowerCase();
-            let val = '';
+                const cellType = (tAttr ? tAttr[1] : '').toLowerCase();
+                let val = '';
 
-            if (cellType === 'inlinestr') {
-                const isMatch = inner.match(/<is(?:\s[^>]*)?>([\s\S]*?)<\/is>/i);
-                val = extractXmlTagTexts(isMatch ? isMatch[1] : inner);
-            } else if (cellType === 's') {
-                const vMatch = inner.match(/<v(?:\s[^>]*)?>([\s\S]*?)<\/v>/i);
-                const sIdx = vMatch ? parseInt(vMatch[1].trim(), 10) : -1;
-                val = sIdx >= 0 && sIdx < sharedStrings.length ? sharedStrings[sIdx] : '';
-            } else if (cellType === 'b') {
-                const vMatch = inner.match(/<v(?:\s[^>]*)?>([\s\S]*?)<\/v>/i);
-                val = vMatch && vMatch[1].trim() === '1' ? 'TRUE' : 'FALSE';
-            } else {
-                const vMatch = inner.match(/<v(?:\s[^>]*)?>([\s\S]*?)<\/v>/i);
-                if (vMatch) {
-                    val = decodeXmlEntities(vMatch[1]);
-                } else if (/<t\b/i.test(inner)) {
-                    val = extractXmlTagTexts(inner);
+                if (cellType === 'inlinestr') {
+                    const isMatch = inner.match(/<is(?:\s[^>]*)?>([\s\S]*?)<\/is>/i);
+                    val = extractXmlTagTexts(isMatch ? isMatch[1] : inner);
+                } else if (cellType === 's') {
+                    const vMatch = inner.match(/<v(?:\s[^>]*)?>([\s\S]*?)<\/v>/i);
+                    const sIdx = vMatch ? parseInt(vMatch[1].trim(), 10) : -1;
+                    val = sIdx >= 0 && sIdx < sharedStrings.length ? sharedStrings[sIdx] : '';
+                } else if (cellType === 'b') {
+                    const vMatch = inner.match(/<v(?:\s[^>]*)?>([\s\S]*?)<\/v>/i);
+                    val = vMatch && vMatch[1].trim() === '1' ? 'TRUE' : 'FALSE';
+                } else {
+                    const vMatch = inner.match(/<v(?:\s[^>]*)?>([\s\S]*?)<\/v>/i);
+                    if (vMatch) {
+                        val = decodeXmlEntities(vMatch[1]);
+                    } else if (/<t\b/i.test(inner)) {
+                        val = extractXmlTagTexts(inner);
+                    }
                 }
-            }
 
-            while (rowArr.length <= resolvedCol) rowArr.push('');
-            rowArr[resolvedCol] = val;
+                while (rowArr.length <= resolvedCol) rowArr.push('');
+                rowArr[resolvedCol] = val;
+            }
         }
-        if (rowArr.some((c) => (c || '').trim().length > 0)) {
-            matrix.push(rowArr);
-        }
+        matrix[rowNum - 1] = rowArr;
     }
     return matrix;
 }
 
 function selectXlsxSheetMatrices(entries: Record<string, Uint8Array>): string[][][] {
     const decoder = new TextDecoder('utf-8');
-    const ssBytes = entries['xl/sharedStrings.xml'];
+    const findEntry = (pathKey: string): Uint8Array | undefined => {
+        if (entries[pathKey]) return entries[pathKey];
+        const lower = pathKey.toLowerCase();
+        const foundKey = Object.keys(entries).find((k) => k.toLowerCase() === lower);
+        return foundKey ? entries[foundKey] : undefined;
+    };
+
+    const ssBytes = findEntry('xl/sharedStrings.xml');
     const sharedStrings = ssBytes ? parseSharedStringsXml(decoder.decode(ssBytes)) : [];
 
-    const wbBytes = entries['xl/workbook.xml'];
-    const relsBytes = entries['xl/_rels/workbook.xml.rels'];
+    const wbBytes = findEntry('xl/workbook.xml');
+    const relsBytes = findEntry('xl/_rels/workbook.xml.rels');
     const targetPaths: { name: string; path: string }[] = [];
 
     if (wbBytes && relsBytes) {
@@ -363,7 +474,8 @@ function selectXlsxSheetMatrices(entries: Record<string, Uint8Array>): string[][
             const rid = ridMatch ? ridMatch[1] : '';
             const relTarget = rid ? relMap[rid] : '';
             if (relTarget) {
-                const normPath = relTarget.startsWith('/') ? relTarget.slice(1) : `xl/${relTarget.replace(/^\.\//, '')}`;
+                const stripped = relTarget.replace(/^\/+/, '').replace(/^\.\//, '');
+                const normPath = /^xl\//i.test(stripped) ? stripped : `xl/${stripped}`;
                 targetPaths.push({ name, path: normPath });
             }
         }
@@ -383,8 +495,9 @@ function selectXlsxSheetMatrices(entries: Record<string, Uint8Array>): string[][
     const finalSheets = selected.length > 0 ? selected : targetPaths.slice(0, 1);
 
     return finalSheets
-        .filter((s) => !!entries[s.path])
-        .map((s) => parseWorksheetXml(decoder.decode(entries[s.path]), sharedStrings));
+        .map((s) => findEntry(s.path))
+        .filter((bytes): bytes is Uint8Array => !!bytes)
+        .map((bytes) => parseWorksheetXml(decoder.decode(bytes), sharedStrings));
 }
 
 export async function parseExcelOrCsvRowsClient(file: File): Promise<ParsedExcelQuestionRow[]> {
@@ -418,28 +531,37 @@ export async function parseExcelOrCsvRowsClient(file: File): Promise<ParsedExcel
         let headerIdx = -1;
         let resolvedCols: Record<string, number> = {};
 
-        for (let rIdx = 0; rIdx < Math.min(rawRows.length, 15); rIdx++) {
+        for (let rIdx = 0; rIdx < Math.min(rawRows.length, 25); rIdx++) {
             const row = rawRows[rIdx] || [];
             const colMap: Record<string, number> = {};
+            const usedCols = new Set<number>();
             const normHeaders = row.map((v) => normalizeColumnName(v || ''));
 
+            // Pass 1: exact normalized header matches across all canonical fields
             for (const [canon, aliasList] of Object.entries(COLUMN_ALIASES)) {
-                let foundIdx = -1;
                 for (let cI = 0; cI < normHeaders.length; cI++) {
+                    if (usedCols.has(cI)) continue;
                     if (normHeaders[cI] && aliasList.includes(normHeaders[cI])) {
-                        foundIdx = cI;
+                        colMap[canon] = cI;
+                        usedCols.add(cI);
                         break;
                     }
                 }
-                if (foundIdx < 0) {
-                    for (let cI = 0; cI < normHeaders.length; cI++) {
-                        if (normHeaders[cI] && aliasList.some((al) => normHeaders[cI].includes(al))) {
-                            foundIdx = cI;
-                            break;
-                        }
+            }
+
+            // Pass 2: substring fallback ONLY on unassigned columns using aliases >= 4 chars
+            for (const [canon, aliasList] of Object.entries(COLUMN_ALIASES)) {
+                if (colMap[canon] !== undefined) continue;
+                const longAliases = aliasList.filter((al) => al.length >= 4);
+                if (longAliases.length === 0) continue;
+                for (let cI = 0; cI < normHeaders.length; cI++) {
+                    if (usedCols.has(cI)) continue;
+                    if (normHeaders[cI] && longAliases.some((al) => normHeaders[cI].includes(al))) {
+                        colMap[canon] = cI;
+                        usedCols.add(cI);
+                        break;
                     }
                 }
-                if (foundIdx >= 0) colMap[canon] = foundIdx;
             }
 
             if (colMap.question_text !== undefined || colMap.q_no !== undefined || colMap.case_scenario_context !== undefined) {
@@ -534,26 +656,72 @@ function findMatchingRow(
     rows: ParsedExcelQuestionRow[],
     qNo: string,
     groupId?: string,
-    usedRowNums?: Set<number>
+    usedRowNums?: Set<number>,
+    hints?: { paperName?: string; textHint?: string; contextHint?: string }
 ): ParsedExcelQuestionRow | undefined {
     const nQ = normKey(qNo);
     const nG = normKey(groupId);
+    const stripNum = (v: string) => normKey(v).replace(/^[().]+|[().]+$/g, '').replace(/^q(?=\d)/, '');
+    const sQ = stripNum(qNo);
+    const targetPaper = hints?.paperName ? stripPaperPrefix(hints.paperName) : '';
+    const textProbe = normKey(hints?.textHint).slice(0, 36);
+    const ctxProbe = normKey(hints?.contextHint).slice(0, 36);
+
+    const scoreCandidate = (r: ParsedExcelQuestionRow): number => {
+        let score = 0;
+        if (targetPaper && r.hasExplicitPaper && stripPaperPrefix(r.paper) === targetPaper) score += 6;
+        if (textProbe) {
+            const rq = normKey(r.questionClean);
+            if (rq.includes(textProbe) || (rq.slice(0, 36) && normKey(hints?.textHint).includes(rq.slice(0, 36)))) score += 12;
+            else if (textProbe.slice(0, 16) && rq.slice(0, 56).includes(textProbe.slice(0, 16))) score += 5;
+        }
+        if (ctxProbe) {
+            const rc = normKey(r.contextClean);
+            if (rc.includes(ctxProbe) || (rc.slice(0, 36) && normKey(hints?.contextHint).includes(rc.slice(0, 36)))) score += 8;
+        }
+        if ((r.questionTables?.length || 0) > 0 || (r.answerTables?.length || 0) > 0 || (r.contextTables?.length || 0) > 0) score += 1;
+        return score;
+    };
+
+    const pickBest = (candidates: ParsedExcelQuestionRow[]): ParsedExcelQuestionRow | undefined => {
+        if (candidates.length === 0) return undefined;
+        if (candidates.length === 1) return candidates[0];
+        return [...candidates].sort((a, b) => scoreCandidate(b) - scoreCandidate(a))[0];
+    };
+
+    const isUnused = (r: ParsedExcelQuestionRow) => !usedRowNums || !usedRowNums.has(r.rowNum);
 
     if (nG && nQ) {
-        const exact = rows.find((r) => normKey(r.groupId) === nG && normKey(r.qNo) === nQ && (!usedRowNums || !usedRowNums.has(r.rowNum)));
+        const exact = pickBest(rows.filter((r) => isUnused(r) && normKey(r.groupId) === nG && normKey(r.qNo) === nQ));
         if (exact) return exact;
+        if (sQ) {
+            const stripped = pickBest(rows.filter((r) => isUnused(r) && normKey(r.groupId) === nG && stripNum(r.qNo) === sQ));
+            if (stripped) return stripped;
+        }
     }
     if (nQ) {
         const byStandaloneQ = !nG
-            ? rows.find((r) => normKey(r.qNo) === nQ && !normKey(r.groupId) && (!usedRowNums || !usedRowNums.has(r.rowNum)))
-            : rows.find((r) => normKey(r.qNo) === nQ && normKey(r.groupId) === nG && (!usedRowNums || !usedRowNums.has(r.rowNum)));
-        if (byStandaloneQ) return byStandaloneQ;
-        const looseQ = rows.find((r) => normKey(r.qNo) === nQ && (!usedRowNums || !usedRowNums.has(r.rowNum)));
+            ? rows.filter((r) => isUnused(r) && normKey(r.qNo) === nQ && !normKey(r.groupId))
+            : rows.filter((r) => isUnused(r) && normKey(r.qNo) === nQ && normKey(r.groupId) === nG);
+        const bestStandalone = pickBest(byStandaloneQ);
+        if (bestStandalone) return bestStandalone;
+
+        const looseQ = pickBest(rows.filter((r) => isUnused(r) && normKey(r.qNo) === nQ));
         if (looseQ) return looseQ;
+
+        if (sQ) {
+            const looseStripped = pickBest(rows.filter((r) => isUnused(r) && stripNum(r.qNo) === sQ && (!nG ? !normKey(r.groupId) : normKey(r.groupId) === nG)));
+            if (looseStripped) return looseStripped;
+        }
     }
     if (nG) {
-        const byG = rows.find((r) => normKey(r.groupId) === nG && (!usedRowNums || !usedRowNums.has(r.rowNum)));
+        const byG = pickBest(rows.filter((r) => isUnused(r) && normKey(r.groupId) === nG));
         if (byG) return byG;
+    }
+    if (textProbe && textProbe.length >= 16) {
+        const byText = rows.filter((r) => isUnused(r) && (normKey(r.questionClean).includes(textProbe) || (normKey(r.questionClean).length >= 16 && normKey(hints?.textHint).includes(normKey(r.questionClean).slice(0, 36)))));
+        const bestText = pickBest(byText);
+        if (bestText) return bestText;
     }
     return undefined;
 }
@@ -721,37 +889,89 @@ export function applyParsedExcelTablesToPayload(
     let hydratedCount = 0;
     const usedRowNums = new Set<number>();
 
+    const stripQNum = (v: string | undefined | null): string =>
+        normKey(v).replace(/^[().]+|[().]+$/g, '').replace(/^q(?=\d)/, '');
+
+    const textOverlapScore = (a?: string, b?: string): number => {
+        const na = normKey(a);
+        const nb = normKey(b);
+        if (!na || !nb) return 0;
+        const probe = na.slice(0, 36);
+        const probeB = nb.slice(0, 36);
+        if (probe && nb.includes(probe)) return 10;
+        if (probeB && na.includes(probeB)) return 10;
+        if (probe.slice(0, 16) && nb.slice(0, 48).includes(probe.slice(0, 16))) return 5;
+        return 0;
+    };
+
+    const pickBestGroupRows = (q: any, nG: string): ParsedExcelQuestionRow[] => {
+        if (!nG) return [];
+        const allMatching = rows.filter((r) => normKey(r.groupId) === nG);
+        if (allMatching.length === 0) return [];
+        const unused = allMatching.filter((r) => !usedRowNums.has(r.rowNum));
+        const pool = unused.length > 0 ? unused : allMatching;
+        if (q?.suggested_paper_name) {
+            const pTarget = stripPaperPrefix(q.suggested_paper_name);
+            const paperFiltered = pool.filter((r) => r.hasExplicitPaper && stripPaperPrefix(r.paper) === pTarget);
+            if (paperFiltered.length > 0) return paperFiltered;
+        }
+        return pool;
+    };
+
     for (const sec of nextPayload.sections) {
         for (const q of sec.questions || []) {
             const subList = q.subquestions || q.sub_questions || [];
             const isScenario = q.question_type === 'CASE_SCENARIO' || !!(q.case_scenario_passage && q.case_scenario_passage.trim());
+            const nG = normKey(q.question_number);
+            const scopedGroupRows = subList.length > 0 || isScenario ? pickBestGroupRows(q, nG) : [];
 
             if (isScenario) {
-                const nG = normKey(q.question_number);
-                const groupRows = rows.filter((r) => normKey(r.groupId) === nG);
-                const ctxRow = groupRows.find((r) => r.contextTables.length > 0) || groupRows.find((r) => r.hasExplicitSource && r.source) || groupRows[0];
+                const ctxCandidates = scopedGroupRows.filter((r) => r.contextClean || (r.contextTables?.length || 0) > 0);
+                const sortedCtx = [...(ctxCandidates.length > 0 ? ctxCandidates : scopedGroupRows)].sort((a, b) => {
+                    const tDiff = (b.contextTables?.length || 0) - (a.contextTables?.length || 0);
+                    if (tDiff !== 0) return tDiff;
+                    const oDiff = textOverlapScore(b.contextClean, q.case_scenario_passage) - textOverlapScore(a.contextClean, q.case_scenario_passage);
+                    if (oDiff !== 0) return oDiff;
+                    return (b.contextClean?.length || 0) - (a.contextClean?.length || 0);
+                });
+                const ctxRow = sortedCtx[0] || scopedGroupRows.find((r) => r.hasExplicitSource && r.source) || scopedGroupRows[0];
                 if (ctxRow) {
-                    if (ctxRow.contextTables.length > 0) {
+                    if ((ctxRow.contextTables?.length || 0) > 0) {
                         q.case_scenario_passage = ctxRow.contextClean || q.case_scenario_passage;
                         q.scenario_table_data = ctxRow.contextTables;
                         q.table_data = ctxRow.contextTables;
                         q.structured_table = ctxRow.contextTables;
                         hydratedCount++;
                     }
-                    const metaRow = groupRows.find((r) => r.hasExplicitLevel || r.hasExplicitPaper || r.hasExplicitSource) || ctxRow;
+                    const metaRow = scopedGroupRows.find((r) => r.hasExplicitLevel || r.hasExplicitPaper || r.hasExplicitSource) || ctxRow;
                     if (applyRowMetadata(q, metaRow)) hydratedCount++;
                 }
             }
 
             if (subList.length > 0) {
-                const nG = normKey(q.question_number);
-                const groupRows = rows.filter((r) => normKey(r.groupId) === nG);
                 const matchedGroupRows: ParsedExcelQuestionRow[] = [];
 
                 subList.forEach((sq: any, sIdx: number) => {
                     const sqId = sq.sub_question_number || sq.identifier || '';
-                    const row = findMatchingRow(rows, sqId, q.question_number, usedRowNums)
-                        || (sIdx < groupRows.length && !usedRowNums.has(groupRows[sIdx].rowNum) ? groupRows[sIdx] : undefined);
+                    const sqOrig = String(sq.original_question_number || '');
+                    const sqOrigShort = nG && sqOrig.toLowerCase().startsWith(`${String(q.question_number || '').toLowerCase()}.`)
+                        ? sqOrig.slice(String(q.question_number || '').length + 1)
+                        : sqOrig;
+                    const sqTextHint = sq.question_text || sq.sub_text || '';
+                    const unusedScoped = scopedGroupRows.filter((r) => !usedRowNums.has(r.rowNum));
+
+                    const row =
+                        unusedScoped.find((r) => normKey(r.qNo) === normKey(sqId))
+                        || (sqOrigShort ? unusedScoped.find((r) => stripQNum(r.qNo) === stripQNum(sqOrigShort)) : undefined)
+                        || (stripQNum(sqId) ? unusedScoped.find((r) => stripQNum(r.qNo) === stripQNum(sqId)) : undefined)
+                        || (sqTextHint ? unusedScoped.find((r) => textOverlapScore(r.questionClean, sqTextHint) >= 5) : undefined)
+                        || findMatchingRow(rows, sqId, q.question_number, usedRowNums, {
+                            paperName: q.suggested_paper_name,
+                            textHint: sqTextHint,
+                        })
+                        || (sIdx < scopedGroupRows.length && !usedRowNums.has(scopedGroupRows[sIdx].rowNum) ? scopedGroupRows[sIdx] : undefined)
+                        || unusedScoped[0];
+
                     if (!row) return;
                     usedRowNums.add(row.rowNum);
                     matchedGroupRows.push(row);
@@ -771,13 +991,13 @@ export function applyParsedExcelTablesToPayload(
                         }
                     }
 
-                    if (row.questionTables.length > 0) {
+                    if ((row.questionTables?.length || 0) > 0) {
                         sq.question_text = row.questionClean || sq.question_text;
                         sq.table_data = row.questionTables;
                         sq.structured_table = row.questionTables;
                         hydratedCount++;
                     }
-                    if (row.answerTables.length > 0) {
+                    if ((row.answerTables?.length || 0) > 0) {
                         if (!sq.matched_answer) sq.matched_answer = {};
                         if (!sq.official_answer) sq.official_answer = {};
                         const cleanAns = row.answerClean || sq.matched_answer.solution_text || sq.matched_answer.answer_text || '';
@@ -785,16 +1005,18 @@ export function applyParsedExcelTablesToPayload(
                         sq.matched_answer.answer_text = cleanAns;
                         sq.matched_answer.answer_table_data = row.answerTables;
                         sq.matched_answer.structured_table = row.answerTables;
+                        sq.matched_answer.table_data = row.answerTables;
                         sq.official_answer.solution_text = cleanAns;
                         sq.official_answer.answer_text = cleanAns;
                         sq.official_answer.answer_table_data = row.answerTables;
                         sq.official_answer.structured_table = row.answerTables;
+                        sq.official_answer.table_data = row.answerTables;
                         hydratedCount++;
                     }
                 });
 
                 if (!isScenario) {
-                    const metaCandidates = matchedGroupRows.length > 0 ? matchedGroupRows : groupRows;
+                    const metaCandidates = matchedGroupRows.length > 0 ? matchedGroupRows : scopedGroupRows;
                     const metaRow = metaCandidates.find((r) => r.hasExplicitLevel || r.hasExplicitPaper || r.hasExplicitSource) || metaCandidates[0];
                     if (metaRow && applyRowMetadata(q, metaRow)) {
                         hydratedCount++;
@@ -804,16 +1026,25 @@ export function applyParsedExcelTablesToPayload(
                 q.subquestions = subList;
                 q.sub_questions = subList;
             } else {
-                const row = findMatchingRow(rows, q.question_number, undefined, usedRowNums);
+                const row = findMatchingRow(rows, q.question_number, undefined, usedRowNums, {
+                    paperName: q.suggested_paper_name,
+                    textHint: q.question_text,
+                    contextHint: q.case_scenario_passage,
+                });
                 if (row) {
                     usedRowNums.add(row.rowNum);
-                    if (!isScenario && row.questionTables.length > 0) {
+                    if ((row.contextTables?.length || 0) > 0) {
+                        q.case_scenario_passage = row.contextClean || q.case_scenario_passage;
+                        q.scenario_table_data = row.contextTables;
+                        hydratedCount++;
+                    }
+                    if (!isScenario && (row.questionTables?.length || 0) > 0) {
                         q.question_text = row.questionClean || q.question_text;
                         q.table_data = row.questionTables;
                         q.structured_table = row.questionTables;
                         hydratedCount++;
                     }
-                    if (row.answerTables.length > 0) {
+                    if ((row.answerTables?.length || 0) > 0) {
                         if (!q.matched_answer) q.matched_answer = {};
                         if (!q.official_answer) q.official_answer = {};
                         const cleanAns = row.answerClean || q.matched_answer.solution_text || q.matched_answer.answer_text || '';
@@ -821,10 +1052,12 @@ export function applyParsedExcelTablesToPayload(
                         q.matched_answer.answer_text = cleanAns;
                         q.matched_answer.answer_table_data = row.answerTables;
                         q.matched_answer.structured_table = row.answerTables;
+                        q.matched_answer.table_data = row.answerTables;
                         q.official_answer.solution_text = cleanAns;
                         q.official_answer.answer_text = cleanAns;
                         q.official_answer.answer_table_data = row.answerTables;
                         q.official_answer.structured_table = row.answerTables;
+                        q.official_answer.table_data = row.answerTables;
                         hydratedCount++;
                     }
                     if (applyRowMetadata(q, row)) hydratedCount++;
@@ -833,27 +1066,161 @@ export function applyParsedExcelTablesToPayload(
         }
     }
 
-    const totalTables = countPayloadTables(nextPayload);
-    return { updatedPayload: nextPayload, hydratedCount, totalTables };
+    const { payload: finalPayload, modified: normModified } = normalizePayloadTablesInPlace(nextPayload);
+    if (normModified) hydratedCount++;
+
+    const totalTables = countPayloadTables(finalPayload);
+    return { updatedPayload: finalPayload, hydratedCount, totalTables };
 }
 
-function countTablesInVal(raw: any): number {
-    if (!raw) return 0;
+export function parseRawTablesArray(raw: any): ParsedAccountingTable[] {
+    if (!raw) return [];
     let parsed = raw;
     if (typeof parsed === 'string') {
         try {
             parsed = JSON.parse(parsed);
         } catch {
-            return 0;
+            return [];
         }
     }
     if (Array.isArray(parsed)) {
-        return parsed.filter((t: any) => t && Array.isArray(t.headers) && t.headers.length > 0).length;
+        return parsed.filter((t: any) => t && Array.isArray(t.headers) && t.headers.length > 0);
     }
     if (typeof parsed === 'object' && Array.isArray(parsed.headers) && parsed.headers.length > 0) {
-        return 1;
+        return [{ ...parsed, type: parsed.type || 'cursor' }];
     }
-    return 0;
+    return [];
+}
+
+function mergeTextAndTablesField(
+    rawText: any,
+    existingRaw: any
+): { text: string; tables: ParsedAccountingTable[]; changed: boolean } {
+    const existing = parseRawTablesArray(existingRaw);
+    const str = String(rawText || '');
+    if (!str) {
+        return { text: '', tables: existing, changed: false };
+    }
+    const { cleanText, tables: newlyExtracted } = splitTextAndTablesClient(str, existing.length);
+    if (newlyExtracted.length === 0) {
+        return { text: str, tables: existing, changed: false };
+    }
+    return {
+        text: cleanText,
+        tables: [...existing, ...newlyExtracted],
+        changed: true,
+    };
+}
+
+/**
+ * Normalizes any payload loaded from backend (including legacy 915f391 or AI-imported batches)
+ * by extracting inline [TABLE]...[/TABLE], unclosed [TABLE], HTML <table>, and Markdown pipe
+ * tables from text fields and syncing table aliases across matched_answer/official_answer.
+ */
+export function normalizePayloadTablesInPlace(payload: any): { payload: any; modified: boolean } {
+    if (!payload?.sections || !Array.isArray(payload.sections)) {
+        return { payload, modified: false };
+    }
+
+    let modified = false;
+
+    const syncAnswerPair = (container: any) => {
+        if (!container) return;
+        const mAns = container.matched_answer;
+        const oAns = container.official_answer;
+        if (mAns && oAns) {
+            const mTbls = parseRawTablesArray(mAns.structured_table || mAns.answer_table_data || mAns.table_data);
+            const oTbls = parseRawTablesArray(oAns.structured_table || oAns.answer_table_data || oAns.table_data);
+            if (oTbls.length > mTbls.length) {
+                mAns.structured_table = oTbls;
+                mAns.answer_table_data = oTbls;
+                mAns.table_data = oTbls;
+                modified = true;
+            } else if (mTbls.length > oTbls.length) {
+                oAns.structured_table = mTbls;
+                oAns.answer_table_data = mTbls;
+                oAns.table_data = mTbls;
+                modified = true;
+            }
+        }
+        const ansObj = mAns || oAns;
+        if (ansObj) {
+            const ansText = ansObj.solution_text || ansObj.answer_text || '';
+            const merged = mergeTextAndTablesField(
+                ansText,
+                ansObj.structured_table || ansObj.answer_table_data || ansObj.table_data
+            );
+            if (merged.changed) {
+                for (const targetAns of [mAns, oAns].filter(Boolean)) {
+                    targetAns.solution_text = merged.text;
+                    targetAns.answer_text = merged.text;
+                    targetAns.structured_table = merged.tables;
+                    targetAns.answer_table_data = merged.tables;
+                    targetAns.table_data = merged.tables;
+                }
+                modified = true;
+            }
+        }
+    };
+
+    for (const sec of payload.sections) {
+        for (const q of sec?.questions || []) {
+            if (!q) continue;
+            const isScenario = q.question_type === 'CASE_SCENARIO' || !!(q.case_scenario_passage && String(q.case_scenario_passage).trim());
+
+            if (q.case_scenario_passage) {
+                const scenTblRaw = q.scenario_table_data || (isScenario ? (q.structured_table || q.table_data) : null);
+                const mergedCtx = mergeTextAndTablesField(q.case_scenario_passage, scenTblRaw);
+                if (mergedCtx.changed) {
+                    q.case_scenario_passage = mergedCtx.text;
+                    q.scenario_table_data = mergedCtx.tables;
+                    if (isScenario) {
+                        q.structured_table = mergedCtx.tables;
+                        q.table_data = mergedCtx.tables;
+                    }
+                    modified = true;
+                } else if (isScenario) {
+                    const normScen = parseRawTablesArray(scenTblRaw);
+                    if (normScen.length > 0 && parseRawTablesArray(q.scenario_table_data).length === 0) {
+                        q.scenario_table_data = normScen;
+                        modified = true;
+                    }
+                }
+            }
+
+            const subqs = q.subquestions || q.sub_questions || [];
+            if (subqs.length > 0) {
+                for (const sq of subqs) {
+                    if (!sq) continue;
+                    const sqText = sq.question_text || sq.sub_text || '';
+                    const mergedSq = mergeTextAndTablesField(sqText, sq.structured_table || sq.table_data);
+                    if (mergedSq.changed) {
+                        if (sq.question_text !== undefined) sq.question_text = mergedSq.text;
+                        if (sq.sub_text !== undefined) sq.sub_text = mergedSq.text;
+                        sq.structured_table = mergedSq.tables;
+                        sq.table_data = mergedSq.tables;
+                        modified = true;
+                    }
+                    syncAnswerPair(sq);
+                }
+            } else {
+                const mergedQ = mergeTextAndTablesField(q.question_text, q.structured_table || q.table_data);
+                if (mergedQ.changed) {
+                    q.question_text = mergedQ.text;
+                    q.structured_table = mergedQ.tables;
+                    q.table_data = mergedQ.tables;
+                    modified = true;
+                }
+                syncAnswerPair(q);
+            }
+        }
+    }
+
+    return { payload, modified };
+}
+
+function countTablesInVal(raw: any): number {
+    return parseRawTablesArray(raw).length;
 }
 
 export function countPayloadTables(payload: any): number {
@@ -864,11 +1231,11 @@ export function countPayloadTables(payload: any): number {
             const scT = countTablesInVal(q.scenario_table_data);
             total += qT > 0 ? Math.max(qT, scT) : scT;
             const ans = q.matched_answer || q.official_answer;
-            total += countTablesInVal(ans?.answer_table_data || ans?.structured_table);
+            total += countTablesInVal(ans?.answer_table_data || ans?.structured_table || ans?.table_data);
             for (const sq of q.subquestions || q.sub_questions || []) {
                 total += countTablesInVal(sq.table_data || sq.structured_table);
                 const sqAns = sq.matched_answer || sq.official_answer;
-                total += countTablesInVal(sqAns?.answer_table_data || sqAns?.structured_table);
+                total += countTablesInVal(sqAns?.answer_table_data || sqAns?.structured_table || sqAns?.table_data);
             }
         }
     }
@@ -890,12 +1257,14 @@ export async function hydrateBatchPayloadFromExcelFile(
     const existingTables = countPayloadTables(existingPayload);
 
     const { updatedPayload, hydratedCount, totalTables } = applyParsedExcelTablesToPayload(existingPayload, rows, options);
+    const { payload: normalizedPayload, modified: normModified } = normalizePayloadTablesInPlace(updatedPayload);
+    const finalTotalTables = countPayloadTables(normalizedPayload);
 
-    if (totalTables > existingTables || hydratedCount > 0) {
+    if (finalTotalTables > existingTables || hydratedCount > 0 || normModified) {
         await api.put(`/materials/import-batches/${batchId}/payload/`, {
-            payload: updatedPayload,
+            payload: normalizedPayload,
         });
     }
 
-    return { hydratedCount, totalTables };
+    return { hydratedCount: hydratedCount + (normModified ? 1 : 0), totalTables: Math.max(totalTables, finalTotalTables) };
 }

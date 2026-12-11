@@ -35,12 +35,68 @@ from master_data.models import (
 # 1. TABLE PARSER & RECONSTRUCTION (SPEC PAGE 4 & 6)
 # ─────────────────────────────────────────────────────────────────────────────
 
+def _parse_pipe_lines_to_table(raw_lines: List[str], row_num: int = 0, col_name: str = "Table") -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    cleaned_lines: List[str] = []
+    for ln in raw_lines:
+        s = ln.strip()
+        if not s:
+            continue
+        # Strip outer markdown borders when symmetric (e.g. "| A | B |")
+        if s.startswith("|") and s.endswith("|") and s.count("|") >= 2:
+            s = s[1:-1].strip()
+        # Skip Markdown separator lines like "--- | :--- | ---: "
+        cells_check = [c.strip() for c in s.split("|")]
+        if cells_check and all(re.match(r"^:?-{2,}:?$", c) for c in cells_check if c != "") and any(c for c in cells_check):
+            continue
+        cleaned_lines.append(s)
+
+    if not cleaned_lines:
+        return None, None
+
+    grid = [[c.strip() for c in ln.split("|")] for ln in cleaned_lines]
+    headers = grid[0]
+    if not headers:
+        return None, None
+
+    error_dict = None
+    header_len = len(headers)
+    norm_rows = []
+    for r in grid[1:]:
+        if len(r) != header_len and not error_dict:
+            error_dict = {
+                "row": row_num,
+                "column": col_name,
+                "message": f"header has {header_len} columns but a row has {len(r)}"
+            }
+        if len(r) < header_len:
+            r = r + [""] * (header_len - len(r))
+        elif len(r) > header_len:
+            r = r[:header_len - 1] + [" | ".join(r[header_len - 1:])]
+        norm_rows.append(r)
+
+    return {"headers": headers, "rows": norm_rows, "type": "cursor"}, error_dict
+
+
+def _html_table_to_bracket_block(html_table: str) -> str:
+    rows_out: List[str] = []
+    for tr_m in re.finditer(r"<tr\b[^>]*>(.*?)</tr>", html_table, flags=re.S | re.I):
+        cells: List[str] = []
+        for cell_m in re.finditer(r"<t[hd]\b[^>]*>(.*?)</t[hd]>", tr_m.group(1), flags=re.S | re.I):
+            txt = re.sub(r"<[^>]+>", " ", cell_m.group(1))
+            txt = re.sub(r"\s+", " ", txt).strip().replace("|", "/")
+            cells.append(txt)
+        if cells:
+            rows_out.append(" | ".join(cells))
+    if not rows_out:
+        return ""
+    return "\n[TABLE]\n" + "\n".join(rows_out) + "\n[/TABLE]\n"
+
+
 def split_text_and_tables(cell: str, row_num: int = 0, col_name: str = "Table") -> Tuple[str, List[Dict[str, Any]], Optional[Dict[str, Any]]]:
     """
-    Parses inline [TABLE]...[/TABLE] blocks into ordered placeholder tokens
-    ([TABLE-1], [TABLE-2], ...) and structured JSON tables.
-    Validates table shape: each data row must have the same number of columns as the header.
-    Returns: (text_with_placeholders, tables_list, error_dict_if_any)
+    Parses inline [TABLE]...[/TABLE] blocks (plus tolerant variants: spaced tags,
+    unclosed [TABLE] pipe blocks, HTML <table>, and Markdown pipe divider tables)
+    into ordered placeholder tokens ([TABLE-1], [TABLE-2], ...) and structured JSON tables.
     """
     if not cell:
         return "", [], None
@@ -49,33 +105,77 @@ def split_text_and_tables(cell: str, row_num: int = 0, col_name: str = "Table") 
     if not cell_str:
         return "", [], None
 
-    tables = []
+    # 1. Normalize HTML <table> blocks
+    if re.search(r"<table\b", cell_str, flags=re.I):
+        cell_str = re.sub(r"<table\b[^>]*>.*?</table>", lambda m: _html_table_to_bracket_block(m.group(0)), cell_str, flags=re.S | re.I)
+
+    # 2. Normalize closed [ TABLE ]...[/ TABLE(S) ] and symmetric [TABLE-N]...[/TABLE-N] tags without swallowing [TABLE-1] placeholders
+    cell_str = re.sub(r"\[\s*TABLE\s*\](.*?)\[\s*/\s*TABLES?\s*\]", lambda m: f"[TABLE]{m.group(1)}[/TABLE]", cell_str, flags=re.S | re.I)
+    cell_str = re.sub(r"\[\s*TABLE([_-]\d+)\s*\](.*?)\[\s*/\s*TABLE\1\s*\]", lambda m: f"[TABLE]{m.group(2)}[/TABLE]", cell_str, flags=re.S | re.I)
+
+    # 3. Extract pipe lines immediately after an unclosed [TABLE] tag
+    def _close_unclosed_table(txt: str) -> str:
+        parts = re.split(r"(\[TABLE\].*?\[/TABLE\])", txt, flags=re.S | re.I)
+        out_parts = []
+        for part in parts:
+            if part.upper().startswith("[TABLE]") and part.upper().endswith("[/TABLE]"):
+                out_parts.append(part)
+                continue
+            def _repl_unclosed(m):
+                tail = m.group(1)
+                pipe_lines = []
+                rest_lines = []
+                collecting = True
+                for ln in tail.splitlines():
+                    if collecting and "|" in ln and ln.strip():
+                        pipe_lines.append(ln)
+                    elif collecting and not ln.strip() and not pipe_lines:
+                        continue
+                    else:
+                        collecting = False
+                        rest_lines.append(ln)
+                if not pipe_lines:
+                    return m.group(0)
+                rebuilt = "[TABLE]\n" + "\n".join(pipe_lines) + "\n[/TABLE]"
+                if rest_lines:
+                    rebuilt += "\n" + "\n".join(rest_lines)
+                return rebuilt
+            part = re.sub(r"\[\s*TABLE\s*\]([\s\S]*)$", _repl_unclosed, part, flags=re.I)
+            out_parts.append(part)
+        return "".join(out_parts)
+
+    if re.search(r"\[\s*TABLE\b", cell_str, flags=re.I):
+        cell_str = _close_unclosed_table(cell_str)
+
+    # 4. Convert standalone Markdown pipe tables (with explicit --- separator line) outside [TABLE] blocks
+    md_parts = re.split(r"(\[TABLE\].*?\[/TABLE\])", cell_str, flags=re.S | re.I)
+    norm_md_parts = []
+    md_pattern = re.compile(
+        r"(^[^\n]*\|[^\n]*\r?\n\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?\s*(?:\r?\n[^\n]*\|[^\n]*)+)",
+        flags=re.M
+    )
+    for part in md_parts:
+        if part.upper().startswith("[TABLE]") and part.upper().endswith("[/TABLE]"):
+            norm_md_parts.append(part)
+        else:
+            norm_md_parts.append(md_pattern.sub(lambda m: f"\n[TABLE]\n{m.group(1).strip()}\n[/TABLE]\n", part))
+    cell_str = "".join(norm_md_parts)
+
+    tables: List[Dict[str, Any]] = []
     idx = 0
     error_dict = None
 
     def repl(m):
         nonlocal idx, error_dict
-        idx += 1
         block_content = m.group(1).strip()
-        lines = [ln for ln in block_content.splitlines() if ln.strip()]
-        if not lines:
-            return f"[TABLE-{idx}]"
-
-        grid = [[c.strip() for c in ln.split("|")] for ln in lines]
-        header_len = len(grid[0])
-        for r_i, r in enumerate(grid[1:], start=2):
-            if len(r) != header_len and not error_dict:
-                error_dict = {
-                    "row": row_num,
-                    "column": col_name,
-                    "message": f"header has {header_len} columns but a row has {len(r)}"
-                }
-
-        tables.append({
-            "headers": grid[0],
-            "rows": grid[1:],
-            "type": "cursor"
-        })
+        raw_lines = [ln for ln in block_content.splitlines() if ln.strip()]
+        tbl, err = _parse_pipe_lines_to_table(raw_lines, row_num=row_num, col_name=col_name)
+        if not tbl:
+            return ""
+        idx += 1
+        if err and not error_dict:
+            error_dict = err
+        tables.append(tbl)
         return f"[TABLE-{idx}]"
 
     text = re.sub(r"\[TABLE\](.*?)\[/TABLE\]", repl, cell_str, flags=re.S | re.I)
@@ -1495,8 +1595,14 @@ def import_excel_to_verification_batch(
         if has_scenario_context and gid:
             # Case Scenario
             scenarios_count += 1
-            passage = max((r['context'] for r in group if r['context']), key=len, default=f"Case Scenario {gid}")
-            passage_tables = next((r['context_tables'] for r in group if r['context_tables']), [])
+            ctx_candidates = [r for r in group if r['context'] or r['context_tables']]
+            best_ctx_row = max(
+                ctx_candidates,
+                key=lambda r: (len(r.get('context_tables') or []), len(r.get('context') or '')),
+                default=None,
+            )
+            passage = (best_ctx_row['context'] if best_ctx_row and best_ctx_row['context'] else None) or f"Case Scenario {gid}"
+            passage_tables = best_ctx_row['context_tables'] if best_ctx_row else []
             packed_passage_tables = pack_tables(passage_tables)
             total_tables_count += len(passage_tables)
 
@@ -1704,8 +1810,10 @@ def import_excel_to_verification_batch(
             r = group[0]
             s_tbl = pack_tables(r['question_tables'])
             ans_tbl = pack_tables(r['answer_tables'])
+            ctx_tbl = pack_tables(r['context_tables'])
             if r['question_tables']: total_tables_count += len(r['question_tables'])
             if r['answer_tables']: total_tables_count += len(r['answer_tables'])
+            if r['context_tables']: total_tables_count += len(r['context_tables'])
 
             opts = []
             if r['question_type'] == 'MCQ':
@@ -1723,7 +1831,8 @@ def import_excel_to_verification_batch(
                 'question_id': f"q_std_{uuid.uuid4().hex[:8]}",
                 'question_number': r['q_no'],
                 'question_text': r['question_text'],
-                'case_scenario_passage': '',
+                'case_scenario_passage': r['context'] or '',
+                'scenario_table_data': ctx_tbl,
                 'question_type': 'MCQ' if r['question_type'] == 'MCQ' else 'NORMAL',
                 'marks': r['marks'],
                 'difficulty': r['difficulty'],
