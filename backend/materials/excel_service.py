@@ -163,8 +163,10 @@ def resolve_or_create_hierarchy(
     ch_name = chapter_name.strip() if chapter_name else "General Chapter"
     top_name = topic_name.strip() if topic_name else "General Topic"
 
-    # 1. Level (match on qualification + name or name)
+    # 1. Level (match on exact name first, then optional "<QUAL> <name>" variant)
     level_obj = CALevel.objects.filter(name__iexact=lvl_name).first()
+    if not level_obj and qual and not lvl_name.upper().startswith(f"{qual} "):
+        level_obj = CALevel.objects.filter(qualification__iexact=qual, name__iexact=f"{qual} {lvl_name}").first()
     if not level_obj:
         level_obj = CALevel.objects.create(
             qualification=qual,
@@ -175,8 +177,10 @@ def resolve_or_create_hierarchy(
         level_obj.qualification = qual
         level_obj.save(update_fields=['qualification'])
 
-    # 2. Paper
+    # 2. Paper (exact match under level first, then "<Paper N> - <name>" suffix match)
     paper_obj = ICAIPaper.objects.filter(level=level_obj, name__iexact=ppr_name).first()
+    if not paper_obj:
+        paper_obj = ICAIPaper.objects.filter(level=level_obj, name__iendswith=f"- {ppr_name}").first()
     if not paper_obj:
         paper_obj = ICAIPaper.objects.create(
             level=level_obj,

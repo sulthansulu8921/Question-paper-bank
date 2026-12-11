@@ -2837,7 +2837,30 @@ def publish_approved_questions_to_database(job, approved_only=True):
                 if not target_icai_topic and q.get("suggested_chapter_id"):
                     ch_obj = ICAIChapter.objects.filter(id=q["suggested_chapter_id"]).first()
                     if ch_obj:
-                        target_icai_topic = ICAITopic.objects.filter(chapter=ch_obj).first()
+                        top_name_hint = str(q.get("suggested_topic_name") or q.get("topic_name") or "").strip()
+                        if top_name_hint:
+                            target_icai_topic = ICAITopic.objects.filter(chapter=ch_obj, name__iexact=top_name_hint).first()
+                        if not target_icai_topic:
+                            target_icai_topic = ICAITopic.objects.filter(chapter=ch_obj).first()
+                if not target_icai_topic and (
+                    q.get("suggested_paper_name") or q.get("suggested_chapter_name") or q.get("chapter_name") or q.get("suggested_level_name")
+                ):
+                    try:
+                        from materials.excel_service import resolve_or_create_hierarchy
+                        lvl_hint = str(q.get("suggested_level_name") or (job.level.name if job.level else job.ca_level) or "CA Intermediate").strip()
+                        ppr_hint = str(q.get("suggested_paper_name") or (job.paper.name if job.paper else "") or "General Paper").strip()
+                        ch_hint = str(q.get("suggested_chapter_name") or q.get("chapter_name") or "General Chapter").strip()
+                        top_hint = str(q.get("suggested_topic_name") or q.get("topic_name") or "General Practice").strip()
+                        _, _, _, resolved_top = resolve_or_create_hierarchy(
+                            qualification=lvl_hint.split()[0] if lvl_hint else "CA",
+                            level_name=lvl_hint,
+                            paper_name=ppr_hint,
+                            chapter_name=ch_hint,
+                            topic_name=top_hint,
+                        )
+                        target_icai_topic = resolved_top
+                    except Exception:
+                        pass
                 if not target_icai_topic:
                     target_icai_topic = job.topic
 

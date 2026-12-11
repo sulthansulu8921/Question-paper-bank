@@ -11,13 +11,19 @@ export interface ParsedExcelQuestionRow {
     groupId: string;
     qualification: string;
     level: string;
+    hasExplicitLevel: boolean;
     paper: string;
+    hasExplicitPaper: boolean;
     chapter: string;
+    hasExplicitChapter: boolean;
     topic: string;
+    hasExplicitTopic: boolean;
     source: string;
     hasExplicitSource: boolean;
     year: string;
+    hasExplicitYear: boolean;
     attempt: string;
+    hasExplicitAttempt: boolean;
     section: string;
     qNo: string;
     questionType: string;
@@ -473,20 +479,32 @@ export async function parseExcelOrCsvRowsClient(file: File): Promise<ParsedExcel
             const { cleanText: questionClean, tables: questionTables } = splitTextAndTablesClient(qTextRaw);
             const { cleanText: answerClean, tables: answerTables } = splitTextAndTablesClient(getVal(rVals, 'answer_solution'));
 
+            const rawLevel = getVal(rVals, 'level');
+            const rawPaper = getVal(rVals, 'paper');
+            const rawChapter = getVal(rVals, 'chapter');
+            const rawTopic = getVal(rVals, 'topic');
             const rawSource = getVal(rVals, 'source');
+            const rawYear = getVal(rVals, 'year');
+            const rawAttempt = getVal(rVals, 'attempt');
 
             parsedRows.push({
                 rowNum: i + 1,
                 groupId: getVal(rVals, 'group_id'),
                 qualification: getVal(rVals, 'qualification') || 'CA',
-                level: getVal(rVals, 'level') || 'CA Intermediate',
-                paper: getVal(rVals, 'paper') || 'Advanced Accounting',
-                chapter: getVal(rVals, 'chapter') || '',
-                topic: getVal(rVals, 'topic') || '',
+                level: rawLevel || 'CA Intermediate',
+                hasExplicitLevel: Boolean(rawLevel),
+                paper: rawPaper || 'Advanced Accounting',
+                hasExplicitPaper: Boolean(rawPaper),
+                chapter: rawChapter || '',
+                hasExplicitChapter: Boolean(rawChapter),
+                topic: rawTopic || '',
+                hasExplicitTopic: Boolean(rawTopic),
                 source: rawSource || 'PYQ',
                 hasExplicitSource: Boolean(rawSource),
-                year: getVal(rVals, 'year') || '2025',
-                attempt: normalizeAttempt(getVal(rVals, 'attempt')),
+                year: rawYear || '2025',
+                hasExplicitYear: Boolean(rawYear),
+                attempt: normalizeAttempt(rawAttempt),
+                hasExplicitAttempt: Boolean(rawAttempt),
                 section: getVal(rVals, 'section'),
                 qNo,
                 questionType: qType,
@@ -543,6 +561,53 @@ function findMatchingRow(
 export interface ExcelHydrationOptions {
     overrideClassification?: boolean;
     preserveExisting?: boolean;
+    levels?: any[];
+    papers?: any[];
+}
+
+function normLabel(s: string | undefined | null): string {
+    return (s || '').trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+function stripPaperPrefix(s: string | undefined | null): string {
+    return normLabel(s).replace(/^paper\s*\d+\s*[-–:]\s*/i, '').trim();
+}
+
+export function findMasterLevelMatch(levels: any[] | undefined, levelName?: string, qualification?: string): any | null {
+    if (!levels || levels.length === 0 || !levelName) return null;
+    const target = normLabel(levelName);
+    if (!target) return null;
+    const qual = normLabel(qualification);
+    const exact = levels.find((l) => normLabel(l?.name) === target);
+    if (exact) return exact;
+    if (qual) {
+        const withQual = levels.find((l) => normLabel(l?.name) === `${qual} ${target}`);
+        if (withQual) return withQual;
+    }
+    const noQualTarget = target.replace(/^(ca|cma|cs)\s+/, '');
+    return levels.find((l) => normLabel(l?.name).replace(/^(ca|cma|cs)\s+/, '') === noQualTarget) || null;
+}
+
+export function findMasterPaperMatch(papers: any[] | undefined, paperName?: string, levelId?: string | number | null): any | null {
+    if (!papers || papers.length === 0 || !paperName) return null;
+    const target = normLabel(paperName);
+    const targetStripped = stripPaperPrefix(paperName);
+    if (!target) return null;
+
+    const searchPool = levelId
+        ? [
+            papers.filter((p) => String(p?.level) === String(levelId) || String(p?.level_id) === String(levelId)),
+            papers,
+          ]
+        : [papers];
+
+    for (const pool of searchPool) {
+        const exact = pool.find((p) => normLabel(p?.name) === target);
+        if (exact) return exact;
+        const bySuffix = pool.find((p) => stripPaperPrefix(p?.name) === targetStripped);
+        if (bySuffix) return bySuffix;
+    }
+    return null;
 }
 
 export function applyParsedExcelTablesToPayload(
@@ -560,8 +625,13 @@ export function applyParsedExcelTablesToPayload(
         nextPayload.override_classification = overrideCls;
     }
 
+    const masterLevels = options?.levels;
+    const masterPapers = options?.papers;
+
     const applyRowMetadata = (targetQ: any, row: ParsedExcelQuestionRow): boolean => {
         let changed = false;
+        const canOverwrite = !overrideCls && !options?.preserveExisting;
+
         if (!overrideCls && row.hasExplicitSource && row.source) {
             const curSrc = String(targetQ.source || '').trim();
             if (!options?.preserveExisting || !curSrc || curSrc === 'Mock Test Paper' || curSrc === 'Mock Test Paper – Series I') {
@@ -574,10 +644,74 @@ export function applyParsedExcelTablesToPayload(
             targetQ.source = row.source;
             changed = true;
         }
-        if (!targetQ.suggested_level_name && row.level) { targetQ.suggested_level_name = row.level; changed = true; }
-        if (!targetQ.suggested_paper_name && row.paper) { targetQ.suggested_paper_name = row.paper; changed = true; }
-        if (!targetQ.year && row.year) { targetQ.year = row.year; changed = true; }
-        if (!targetQ.attempt && row.attempt) { targetQ.attempt = row.attempt; changed = true; }
+
+        if ((canOverwrite && row.hasExplicitLevel && row.level) || (!targetQ.suggested_level_name && row.level)) {
+            if (normLabel(targetQ.suggested_level_name) !== normLabel(row.level)) {
+                targetQ.suggested_level_name = row.level;
+                changed = true;
+            }
+        }
+        const levelHint = targetQ.suggested_level_name || (row.hasExplicitLevel ? row.level : '');
+        const matchedLvl = findMasterLevelMatch(masterLevels, levelHint, row.qualification);
+        if (matchedLvl) {
+            if (String(targetQ.suggested_level_id || '') !== String(matchedLvl.id)) {
+                targetQ.suggested_level_id = matchedLvl.id;
+                changed = true;
+            }
+        } else if (!overrideCls && row.hasExplicitLevel && row.level && targetQ.suggested_level_id && masterLevels && masterLevels.length > 0) {
+            const existingLvl = masterLevels.find((l) => String(l?.id) === String(targetQ.suggested_level_id));
+            if (existingLvl && normLabel(existingLvl.name) !== normLabel(row.level)) {
+                targetQ.suggested_level_id = null;
+                changed = true;
+            }
+        }
+
+        if ((canOverwrite && row.hasExplicitPaper && row.paper) || (!targetQ.suggested_paper_name && row.paper)) {
+            if (normLabel(targetQ.suggested_paper_name) !== normLabel(row.paper)) {
+                targetQ.suggested_paper_name = row.paper;
+                changed = true;
+            }
+        }
+        const paperHint = targetQ.suggested_paper_name || (row.hasExplicitPaper ? row.paper : '');
+        const matchedPaper = findMasterPaperMatch(masterPapers, paperHint, targetQ.suggested_level_id || matchedLvl?.id);
+        if (matchedPaper) {
+            if (String(targetQ.suggested_paper_id || '') !== String(matchedPaper.id)) {
+                targetQ.suggested_paper_id = matchedPaper.id;
+                changed = true;
+            }
+            if (!targetQ.suggested_level_id && matchedPaper.level) {
+                targetQ.suggested_level_id = matchedPaper.level;
+                changed = true;
+            }
+        }
+
+        if ((canOverwrite && row.hasExplicitChapter && row.chapter) || (!targetQ.suggested_chapter_name && row.chapter)) {
+            if (normLabel(targetQ.suggested_chapter_name) !== normLabel(row.chapter)) {
+                targetQ.suggested_chapter_name = row.chapter;
+                targetQ.chapter_name = row.chapter;
+                changed = true;
+            }
+        }
+        if ((canOverwrite && row.hasExplicitTopic && row.topic) || (!targetQ.suggested_topic_name && row.topic)) {
+            if (normLabel(targetQ.suggested_topic_name) !== normLabel(row.topic)) {
+                targetQ.suggested_topic_name = row.topic;
+                targetQ.topic_name = row.topic;
+                changed = true;
+            }
+        }
+
+        if ((canOverwrite && row.hasExplicitYear && row.year) || (!targetQ.year && row.year)) {
+            if (String(targetQ.year || '').trim() !== String(row.year).trim()) {
+                targetQ.year = row.year;
+                changed = true;
+            }
+        }
+        if ((canOverwrite && row.hasExplicitAttempt && row.attempt) || (!targetQ.attempt && row.attempt)) {
+            if (String(targetQ.attempt || '').trim() !== String(row.attempt).trim()) {
+                targetQ.attempt = row.attempt;
+                changed = true;
+            }
+        }
         if (!targetQ.section && row.section) { targetQ.section = row.section; changed = true; }
         if (!targetQ.tags && row.tags) { targetQ.tags = row.tags; changed = true; }
         if (targetQ.is_important === undefined && row.isImportant) { targetQ.is_important = row.isImportant; changed = true; }
@@ -604,7 +738,7 @@ export function applyParsedExcelTablesToPayload(
                         q.structured_table = ctxRow.contextTables;
                         hydratedCount++;
                     }
-                    const metaRow = groupRows.find((r) => r.hasExplicitSource && r.source) || ctxRow;
+                    const metaRow = groupRows.find((r) => r.hasExplicitLevel || r.hasExplicitPaper || r.hasExplicitSource) || ctxRow;
                     if (applyRowMetadata(q, metaRow)) hydratedCount++;
                 }
             }
@@ -621,6 +755,21 @@ export function applyParsedExcelTablesToPayload(
                     if (!row) return;
                     usedRowNums.add(row.rowNum);
                     matchedGroupRows.push(row);
+
+                    if (!overrideCls && row.hasExplicitChapter && row.chapter && (!options?.preserveExisting || !sq.suggested_chapter_name)) {
+                        if (normLabel(sq.suggested_chapter_name) !== normLabel(row.chapter)) {
+                            sq.suggested_chapter_name = row.chapter;
+                            sq.chapter_name = row.chapter;
+                            hydratedCount++;
+                        }
+                    }
+                    if (!overrideCls && row.hasExplicitTopic && row.topic && (!options?.preserveExisting || !sq.suggested_topic_name)) {
+                        if (normLabel(sq.suggested_topic_name) !== normLabel(row.topic)) {
+                            sq.suggested_topic_name = row.topic;
+                            sq.topic_name = row.topic;
+                            hydratedCount++;
+                        }
+                    }
 
                     if (row.questionTables.length > 0) {
                         sq.question_text = row.questionClean || sq.question_text;
@@ -646,7 +795,7 @@ export function applyParsedExcelTablesToPayload(
 
                 if (!isScenario) {
                     const metaCandidates = matchedGroupRows.length > 0 ? matchedGroupRows : groupRows;
-                    const metaRow = metaCandidates.find((r) => r.hasExplicitSource && r.source) || metaCandidates[0];
+                    const metaRow = metaCandidates.find((r) => r.hasExplicitLevel || r.hasExplicitPaper || r.hasExplicitSource) || metaCandidates[0];
                     if (metaRow && applyRowMetadata(q, metaRow)) {
                         hydratedCount++;
                     }

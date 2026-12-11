@@ -622,6 +622,13 @@
     gap: 0.5rem;
 }
 
+.ai-card-meta-row input,
+.ai-card-meta-row select {
+    background-color: #ffffff;
+    color: #0f172a;
+    color-scheme: light;
+}
+
 .ai-badge {
     font-size: 0.75rem;
     font-weight: 700;

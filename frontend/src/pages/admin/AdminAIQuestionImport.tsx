@@ -15,7 +15,9 @@ import { type ICAISelection } from '@/components/admin/ICAICascadeSelector';
 import {
     hydrateBatchPayloadFromExcelFile,
     parseExcelOrCsvRowsClient,
-    applyParsedExcelTablesToPayload
+    applyParsedExcelTablesToPayload,
+    findMasterLevelMatch,
+    findMasterPaperMatch
 } from '@/utils/excelTableParser';
 import '@/styles/admin/AIQuestionImport.css';
 
@@ -1278,24 +1280,40 @@ export default function AdminAIQuestionImport() {
     const [historyJobs, setHistoryJobs] = useState<QuestionImportJob[]>([]);
     const [loadingHistory, setLoadingHistory] = useState(false);
 
-    // Workspace effective paper & level resolution
+    // Fetch all master papers so name-based Excel levels/papers resolve accurately across CA Final / Foundation / Intermediate
+    const { data: allMasterPapers = [] } = useQuery({
+        queryKey: ['all-master-papers'],
+        queryFn: async () => {
+            const res = await api.get('/master/papers/?page_size=500');
+            return Array.isArray(res.data) ? res.data : (res.data.results || []);
+        },
+    });
+
+    // Workspace effective paper & level resolution (batch/job metadata must take priority over upload sidebar defaults)
     const effectivePaperId = useMemo(() => {
-        if (icaiFilter.paperId) return String(icaiFilter.paperId);
         const bPaper = (activeBatch as any)?.paper;
         if (bPaper) return typeof bPaper === 'object' ? String(bPaper.id) : String(bPaper);
         const jPaper = (activeJob as any)?.paper;
         if (jPaper) return typeof jPaper === 'object' ? String(jPaper.id) : String(jPaper);
-        return '';
+        const payload = activeJob?.extracted_payload || activeBatch?.extracted_payload || activeBatch?.batch_payload;
+        if (payload?.source_format === 'EXCEL' || activeBatch || activeJob) return '';
+        return icaiFilter.paperId ? String(icaiFilter.paperId) : '';
     }, [icaiFilter.paperId, activeBatch, activeJob]);
 
     const effectiveLevelId = useMemo(() => {
-        if (icaiFilter.levelId) return String(icaiFilter.levelId);
         const bLevel = (activeBatch as any)?.level;
         if (bLevel) return typeof bLevel === 'object' ? String(bLevel.id) : String(bLevel);
         const jLevel = (activeJob as any)?.level;
         if (jLevel) return typeof jLevel === 'object' ? String(jLevel.id) : String(jLevel);
-        return '';
-    }, [icaiFilter.levelId, activeBatch, activeJob]);
+        const caLvlName = (activeBatch as any)?.ca_level || (activeJob as any)?.ca_level;
+        if (caLvlName) {
+            const matchedLvl = findMasterLevelMatch(levels, caLvlName);
+            if (matchedLvl?.id) return String(matchedLvl.id);
+        }
+        const payload = activeJob?.extracted_payload || activeBatch?.extracted_payload || activeBatch?.batch_payload;
+        if (payload?.source_format === 'EXCEL' || activeBatch || activeJob) return '';
+        return icaiFilter.levelId ? String(icaiFilter.levelId) : '';
+    }, [icaiFilter.levelId, activeBatch, activeJob, levels]);
 
     // Workspace state
     const [selectedQuestionId, setSelectedQuestionId] = useState<string>('');
@@ -1322,15 +1340,40 @@ export default function AdminAIQuestionImport() {
         return payload.sections?.[0]?.questions?.[0] || null;
     }, [activeJob?.extracted_payload, activeBatch?.extracted_payload, activeBatch?.batch_payload, selectedQuestionId]);
 
-    const activeQuestionLevelId = useMemo(() => {
-        if (activeQuestionObj?.suggested_level_id) return String(activeQuestionObj.suggested_level_id);
-        return effectiveLevelId;
-    }, [activeQuestionObj?.suggested_level_id, effectiveLevelId]);
-
     const activeQuestionPaperId = useMemo(() => {
         if (activeQuestionObj?.suggested_paper_id) return String(activeQuestionObj.suggested_paper_id);
+        if (activeQuestionObj?.suggested_paper_name) {
+            const matchedLvl = activeQuestionObj?.suggested_level_name
+                ? findMasterLevelMatch(levels, activeQuestionObj.suggested_level_name)
+                : null;
+            const candidateLvlId = activeQuestionObj?.suggested_level_id
+                ? String(activeQuestionObj.suggested_level_id)
+                : (matchedLvl?.id ? String(matchedLvl.id) : (effectiveLevelId || null));
+            const matchedPaper = findMasterPaperMatch(
+                allMasterPapers,
+                activeQuestionObj.suggested_paper_name,
+                candidateLvlId
+            );
+            if (matchedPaper?.id) return String(matchedPaper.id);
+        }
         return effectivePaperId;
-    }, [activeQuestionObj?.suggested_paper_id, effectivePaperId]);
+    }, [activeQuestionObj?.suggested_paper_id, activeQuestionObj?.suggested_paper_name, activeQuestionObj?.suggested_level_id, activeQuestionObj?.suggested_level_name, levels, allMasterPapers, effectiveLevelId, effectivePaperId]);
+
+    const activeQuestionLevelId = useMemo(() => {
+        if (activeQuestionObj?.suggested_level_id) return String(activeQuestionObj.suggested_level_id);
+        if (activeQuestionObj?.suggested_level_name) {
+            const matchedLvl = findMasterLevelMatch(levels, activeQuestionObj.suggested_level_name);
+            if (matchedLvl?.id) return String(matchedLvl.id);
+        }
+        if (activeQuestionPaperId) {
+            const pObj = (allMasterPapers || []).find((p: any) => String(p.id) === String(activeQuestionPaperId));
+            const parentLvl = pObj?.level;
+            if (parentLvl) {
+                return typeof parentLvl === 'object' ? String(parentLvl.id) : String(parentLvl);
+            }
+        }
+        return effectiveLevelId;
+    }, [activeQuestionObj?.suggested_level_id, activeQuestionObj?.suggested_level_name, activeQuestionPaperId, levels, allMasterPapers, effectiveLevelId]);
 
     // Fetch master papers for workspace Level -> Paper dropdowns
     const { data: workspacePapers = [] } = useQuery({
@@ -1420,6 +1463,37 @@ export default function AdminAIQuestionImport() {
                                     payload = jobDetail.extracted_payload;
                                 }
                             } catch {}
+                        }
+                        if (payload?.sections) {
+                            const restoredQs: any[] = [];
+                            for (const sec of payload.sections) {
+                                for (const q of sec?.questions || []) {
+                                    if (!q) continue;
+                                    if (!q.suggested_level_id && q.suggested_level_name) {
+                                        const mLvl = findMasterLevelMatch(levels, q.suggested_level_name);
+                                        if (mLvl?.id) q.suggested_level_id = mLvl.id;
+                                    }
+                                    if (!q.suggested_paper_id && q.suggested_paper_name) {
+                                        const mPaper = findMasterPaperMatch(allMasterPapers, q.suggested_paper_name, q.suggested_level_id || null);
+                                        if (mPaper?.id) {
+                                            q.suggested_paper_id = mPaper.id;
+                                            if (!q.suggested_level_id && mPaper.level) {
+                                                q.suggested_level_id = typeof mPaper.level === 'object' ? mPaper.level.id : mPaper.level;
+                                            }
+                                        }
+                                    }
+                                    restoredQs.push(q);
+                                }
+                            }
+                            if (payload?.source_format === 'EXCEL' && restoredQs.length > 0) {
+                                const uniq = (arr: any[]) => Array.from(new Set(arr.map((v) => String(v || '').trim()).filter(Boolean)));
+                                const lvlNames = uniq(restoredQs.map((q) => q.suggested_level_name));
+                                const lvlIds = uniq(restoredQs.map((q) => q.suggested_level_id));
+                                const pprIds = uniq(restoredQs.map((q) => q.suggested_paper_id));
+                                if (lvlNames.length === 1 && !fullBatch.ca_level) fullBatch.ca_level = lvlNames[0];
+                                if (lvlIds.length === 1 && !fullBatch.level) fullBatch.level = Number(lvlIds[0]);
+                                if (pprIds.length === 1 && !fullBatch.paper) fullBatch.paper = Number(pprIds[0]);
+                            }
                         }
                         fullBatch.batch_payload = payload;
                         fullBatch.extracted_payload = payload;
@@ -1810,17 +1884,19 @@ export default function AdminAIQuestionImport() {
             const formData = new FormData();
             formData.append('file', excelFile);
             formData.append('batch_name', `Excel Import: ${excelFile.name.replace(/\.[^/.]+$/, '')}`);
-            if (icaiFilter.levelId) formData.append('level_id', icaiFilter.levelId);
-            if (icaiFilter.paperId) formData.append('paper_id', icaiFilter.paperId);
-            if (icaiFilter.chapterId) formData.append('chapter_id', icaiFilter.chapterId);
-            if (icaiFilter.topicId) formData.append('topic_id', icaiFilter.topicId);
-            if (selectedQualification) formData.append('qualification', selectedQualification);
-            if (caLevel) formData.append('ca_level', caLevel);
-            if (examSession) formData.append('exam_session', examSession);
-            if (examYear) formData.append('exam_year', examYear);
-            if (excelSource.trim()) formData.append('source', excelSource.trim());
+            if (overrideExcelClassification) {
+                if (icaiFilter.levelId) formData.append('level_id', icaiFilter.levelId);
+                if (icaiFilter.paperId) formData.append('paper_id', icaiFilter.paperId);
+                if (icaiFilter.chapterId) formData.append('chapter_id', icaiFilter.chapterId);
+                if (icaiFilter.topicId) formData.append('topic_id', icaiFilter.topicId);
+                if (selectedQualification) formData.append('qualification', selectedQualification);
+                if (caLevel) formData.append('ca_level', caLevel);
+                if (examSession) formData.append('exam_session', examSession);
+                if (examYear) formData.append('exam_year', examYear);
+                if (excelSource.trim()) formData.append('source', excelSource.trim());
+                formData.append('override_classification', 'true');
+            }
             formData.append('target_question_type', targetQuestionType);
-            if (overrideExcelClassification) formData.append('override_classification', 'true');
 
             const resp = await api.post('/materials/questions/import-excel-to-batch/', formData, {
                 headers: { 'Content-Type': 'multipart/form-data' }
@@ -1833,6 +1909,8 @@ export default function AdminAIQuestionImport() {
                 try {
                     const hydration = await hydrateBatchPayloadFromExcelFile(String(batchId), excelFile, {
                         overrideClassification: overrideExcelClassification,
+                        levels,
+                        papers: allMasterPapers,
                     });
                     if (hydration.totalTables > tblCount) {
                         tblCount = hydration.totalTables;
@@ -1864,6 +1942,8 @@ export default function AdminAIQuestionImport() {
                         if (parsedRows.length > 0) {
                             const applied = applyParsedExcelTablesToPayload(payload, parsedRows, {
                                 overrideClassification: overrideExcelClassification,
+                                levels,
+                                papers: allMasterPapers,
                             });
                             payload = applied.updatedPayload;
                             if (applied.totalTables > tblCount) {
@@ -1874,6 +1954,60 @@ export default function AdminAIQuestionImport() {
                         // Ignore client safeguard failure
                     }
                 }
+
+                // Sync batch/job metadata from parsed Excel questions so UI & publish never revert to CA Intermediate defaults
+                if (!overrideExcelClassification && payload?.sections) {
+                    const allQs: any[] = [];
+                    for (const sec of payload.sections) {
+                        for (const q of sec?.questions || []) {
+                            if (q) allQs.push(q);
+                        }
+                    }
+                    const uniqVals = (vals: any[]) => Array.from(new Set(vals.map((v) => String(v || '').trim()).filter(Boolean)));
+                    const singleLvlNames = uniqVals(allQs.map((q) => q.suggested_level_name));
+                    const singleLvlIds = uniqVals(allQs.map((q) => q.suggested_level_id));
+                    const singlePaperIds = uniqVals(allQs.map((q) => q.suggested_paper_id));
+                    const singleSources = uniqVals(allQs.map((q) => q.source));
+                    const singleYears = uniqVals(allQs.map((q) => q.year));
+                    const singleAttempts = uniqVals(allQs.map((q) => q.attempt));
+
+                    const syncPatch: Record<string, any> = {};
+                    if (singleLvlNames.length === 1) {
+                        fullBatch.ca_level = singleLvlNames[0];
+                        syncPatch.ca_level = singleLvlNames[0];
+                    }
+                    if (singleLvlIds.length === 1) {
+                        const lvlNum = Number(singleLvlIds[0]);
+                        if (!Number.isNaN(lvlNum)) {
+                            fullBatch.level = lvlNum;
+                            syncPatch.level = lvlNum;
+                        }
+                    }
+                    if (singlePaperIds.length === 1) {
+                        const pNum = Number(singlePaperIds[0]);
+                        if (!Number.isNaN(pNum)) {
+                            fullBatch.paper = pNum;
+                            syncPatch.paper = pNum;
+                        }
+                    }
+                    if (singleSources.length === 1) {
+                        fullBatch.source = singleSources[0];
+                        syncPatch.source = singleSources[0];
+                    }
+                    if (singleYears.length === 1) {
+                        fullBatch.exam_year = singleYears[0];
+                    }
+                    if (singleAttempts.length === 1) {
+                        fullBatch.exam_session = singleAttempts[0];
+                    }
+                    if (Object.keys(syncPatch).length > 0) {
+                        api.patch(`/materials/import-batches/${batchId}/`, syncPatch).catch(() => {});
+                        if (fullBatch.jobs?.[0]?.id) {
+                            api.patch(`/materials/import-jobs/${fullBatch.jobs[0].id}/`, syncPatch).catch(() => {});
+                        }
+                    }
+                }
+
                 showToast(`✓ File imported! ${resData.total_questions || 0} questions (${tblCount} financial tables) loaded into verification workspace.`);
                 fullBatch.batch_payload = payload;
                 fullBatch.extracted_payload = payload;
@@ -3065,7 +3199,11 @@ export default function AdminAIQuestionImport() {
                 return;
             }
 
-            const { updatedPayload, hydratedCount, totalTables } = applyParsedExcelTablesToPayload(currentPayload, rows);
+            const { updatedPayload, hydratedCount, totalTables } = applyParsedExcelTablesToPayload(currentPayload, rows, {
+                preserveExisting: true,
+                levels,
+                papers: allMasterPapers,
+            });
             commitWorkingPayload(updatedPayload);
 
             if (activeBatch) {
@@ -3123,11 +3261,44 @@ export default function AdminAIQuestionImport() {
             }
         }
 
+        // Ensure each question's Excel/edited level & paper names map to master IDs before saving/publishing
+        for (const q of targetQuestions) {
+            if (!q?.suggested_level_id && q?.suggested_level_name) {
+                const matchedLvl = findMasterLevelMatch(levels, q.suggested_level_name);
+                if (matchedLvl?.id) {
+                    q.suggested_level_id = matchedLvl.id;
+                }
+            }
+            if (!q?.suggested_paper_id && q?.suggested_paper_name) {
+                const matchedPaper = findMasterPaperMatch(
+                    allMasterPapers,
+                    q.suggested_paper_name,
+                    q.suggested_level_id || null
+                );
+                if (matchedPaper?.id) {
+                    q.suggested_paper_id = matchedPaper.id;
+                    if (!q.suggested_level_id && matchedPaper.level) {
+                        const pLvl = typeof matchedPaper.level === 'object' ? matchedPaper.level.id : matchedPaper.level;
+                        if (pLvl) q.suggested_level_id = pLvl;
+                    }
+                }
+            }
+        }
+
         const getDesiredSource = (q: any): string =>
             String(q?.source || activeBatch?.source || activeJob?.source || '').trim();
 
         const distinctSources = Array.from(
             new Set(targetQuestions.map(getDesiredSource).filter(Boolean))
+        );
+        const distinctLevelIds = Array.from(
+            new Set(targetQuestions.map((q: any) => q?.suggested_level_id).filter(Boolean).map(Number).filter((n) => !Number.isNaN(n)))
+        );
+        const distinctLevelNames = Array.from(
+            new Set(targetQuestions.map((q: any) => String(q?.suggested_level_name || '').trim()).filter(Boolean))
+        );
+        const distinctPaperIds = Array.from(
+            new Set(targetQuestions.map((q: any) => q?.suggested_paper_id).filter(Boolean).map(Number).filter((n) => !Number.isNaN(n)))
         );
 
         const batchJobs = activeBatch?.jobs || [];
@@ -3147,6 +3318,24 @@ export default function AdminAIQuestionImport() {
             }
             if (activeBatch?.id && activeBatch.source !== singleSource) {
                 await api.patch(`/materials/import-batches/${activeBatch.id}/`, { source: singleSource }).catch(() => {});
+            }
+        }
+
+        const metaPatch: Record<string, any> = {};
+        if (distinctLevelIds.length === 1) metaPatch.level = distinctLevelIds[0];
+        if (distinctLevelNames.length === 1) metaPatch.ca_level = distinctLevelNames[0];
+        if (distinctPaperIds.length === 1) metaPatch.paper = distinctPaperIds[0];
+        if (Object.keys(metaPatch).length > 0) {
+            for (const j of batchJobs) {
+                if (j?.id) {
+                    await api.patch(`/materials/import-jobs/${j.id}/`, metaPatch).catch(() => {});
+                }
+            }
+            if (batchJobs.length === 0 && primaryJobId) {
+                await api.patch(`/materials/import-jobs/${primaryJobId}/`, metaPatch).catch(() => {});
+            }
+            if (activeBatch?.id) {
+                await api.patch(`/materials/import-batches/${activeBatch.id}/`, metaPatch).catch(() => {});
             }
         }
 
@@ -3977,126 +4166,149 @@ export default function AdminAIQuestionImport() {
                             <span>Exam Classification & Target</span>
                         </h2>
 
-                        {/* QUALIFICATION NAME */}
-                        <div className="ai-form-group">
-                            <label className="ai-form-label">QUALIFICATION NAME</label>
-                            <select
-                                className="ai-form-select"
-                                value={selectedQualification}
-                                onChange={(e) => handleQualificationChange(e.target.value)}
-                            >
-                                <option value="">Select Qualification...</option>
-                                {qualifications.map(q => (
-                                    <option key={q} value={q}>{q}</option>
-                                ))}
-                            </select>
-                        </div>
+                        {(uploadMode !== 'excel' || overrideExcelClassification) ? (
+                            <>
+                                {/* QUALIFICATION NAME */}
+                                <div className="ai-form-group">
+                                    <label className="ai-form-label">QUALIFICATION NAME</label>
+                                    <select
+                                        className="ai-form-select"
+                                        value={selectedQualification}
+                                        onChange={(e) => handleQualificationChange(e.target.value)}
+                                    >
+                                        <option value="">Select Qualification...</option>
+                                        {qualifications.map(q => (
+                                            <option key={q} value={q}>{q}</option>
+                                        ))}
+                                    </select>
+                                </div>
 
-                        {/* COURSE LEVEL */}
-                        <div className="ai-form-group">
-                            <label className="ai-form-label">COURSE LEVEL</label>
-                            <select
-                                className="ai-form-select"
-                                value={icaiFilter.levelId || ''}
-                                onChange={(e) => handleLevelChange(e.target.value)}
-                                disabled={filteredLevels.length === 0}
-                            >
-                                <option value="">{levelsLoading ? 'Loading course levels...' : 'Select Course Level...'}</option>
-                                {filteredLevels.map((l: any) => (
-                                    <option key={l.id} value={String(l.id)}>{l.name}</option>
-                                ))}
-                            </select>
-                        </div>
+                                {/* COURSE LEVEL */}
+                                <div className="ai-form-group">
+                                    <label className="ai-form-label">COURSE LEVEL</label>
+                                    <select
+                                        className="ai-form-select"
+                                        value={icaiFilter.levelId || ''}
+                                        onChange={(e) => handleLevelChange(e.target.value)}
+                                        disabled={filteredLevels.length === 0}
+                                    >
+                                        <option value="">{levelsLoading ? 'Loading course levels...' : 'Select Course Level...'}</option>
+                                        {filteredLevels.map((l: any) => (
+                                            <option key={l.id} value={String(l.id)}>{l.name}</option>
+                                        ))}
+                                    </select>
+                                </div>
 
-                        {/* PAPER */}
-                        <div className="ai-form-group">
-                            <label className="ai-form-label">PAPER</label>
-                            <select
-                                className="ai-form-select"
-                                value={icaiFilter.paperId || ''}
-                                onChange={(e) => handlePaperChange(e.target.value)}
-                                disabled={!icaiFilter.levelId || papersLoading}
-                            >
-                                <option value="">{papersLoading ? 'Loading papers...' : 'Select Paper...'}</option>
-                                {papers.map((p: any) => (
-                                    <option key={p.id} value={String(p.id)}>
-                                        {p.code ? `${p.code} - ${p.name}` : p.name}
-                                    </option>
-                                ))}
-                            </select>
-                        </div>
+                                {/* PAPER */}
+                                <div className="ai-form-group">
+                                    <label className="ai-form-label">PAPER</label>
+                                    <select
+                                        className="ai-form-select"
+                                        value={icaiFilter.paperId || ''}
+                                        onChange={(e) => handlePaperChange(e.target.value)}
+                                        disabled={!icaiFilter.levelId || papersLoading}
+                                    >
+                                        <option value="">{papersLoading ? 'Loading papers...' : 'Select Paper...'}</option>
+                                        {papers.map((p: any) => (
+                                            <option key={p.id} value={String(p.id)}>
+                                                {p.code ? `${p.code} - ${p.name}` : p.name}
+                                            </option>
+                                        ))}
+                                    </select>
+                                </div>
 
-                        {/* CHAPTER (OPTIONAL) */}
-                        {icaiFilter.paperId && chapters.length > 0 && (
-                            <div className="ai-form-group">
-                                <label className="ai-form-label">CHAPTER (OPTIONAL)</label>
-                                <select
-                                    className="ai-form-select"
-                                    value={icaiFilter.chapterId || ''}
-                                    onChange={(e) => setIcaiFilter(prev => ({ ...prev, chapterId: e.target.value }))}
-                                >
-                                    <option value="">All Chapters / General (Optional)</option>
-                                    {chapters.map((ch: any) => (
-                                        <option key={ch.id} value={String(ch.id)}>{ch.name}</option>
-                                    ))}
-                                </select>
+                                {/* CHAPTER (OPTIONAL) */}
+                                {icaiFilter.paperId && chapters.length > 0 && (
+                                    <div className="ai-form-group">
+                                        <label className="ai-form-label">CHAPTER (OPTIONAL)</label>
+                                        <select
+                                            className="ai-form-select"
+                                            value={icaiFilter.chapterId || ''}
+                                            onChange={(e) => setIcaiFilter(prev => ({ ...prev, chapterId: e.target.value }))}
+                                        >
+                                            <option value="">All Chapters / General (Optional)</option>
+                                            {chapters.map((ch: any) => (
+                                                <option key={ch.id} value={String(ch.id)}>{ch.name}</option>
+                                            ))}
+                                        </select>
+                                    </div>
+                                )}
+
+                                <div className="ai-form-group">
+                                    <label className="ai-form-label">Exam Month & Year</label>
+                                    <div style={{ display: 'grid', gridTemplateColumns: '1.2fr 1fr', gap: '0.5rem' }}>
+                                        <input
+                                            type="text"
+                                            className="ai-form-input"
+                                            value={examSession}
+                                            onChange={(e) => setExamSession(e.target.value)}
+                                            placeholder="Month (e.g. May)"
+                                        />
+                                        <input
+                                            type="number"
+                                            className="ai-form-input"
+                                            value={examYear}
+                                            onChange={(e) => setExamYear(e.target.value)}
+                                            placeholder="2026"
+                                        />
+                                    </div>
+                                </div>
+
+                                <div className="ai-form-group">
+                                    <label className="ai-form-label">Question Paper Source</label>
+                                    {uploadMode === 'excel' ? (
+                                        <select
+                                            className="ai-form-select"
+                                            value={excelSource}
+                                            onChange={(e) => setExcelSource(e.target.value)}
+                                        >
+                                            <option value="">Use Excel Row SOURCE Column (Recommended)</option>
+                                            <option value="PYQ">PYQ</option>
+                                            <option value="Suggested Answers">Suggested Answers</option>
+                                            <option value="RTP">RTP</option>
+                                            <option value="MTP-01">MTP-01</option>
+                                            <option value="MTP-02">MTP-02</option>
+                                            <option value="Mock Test Paper – Series I">Mock Test Paper – Series I</option>
+                                            <option value="Mock Test Paper – Series II">Mock Test Paper – Series II</option>
+                                            <option value="Revision Test Paper (RTP)">Revision Test Paper (RTP)</option>
+                                            <option value="Suggested Answers / Past Exam">Suggested Answers / Past Exam</option>
+                                            <option value="Study Material Practice Question">Study Material Practice Question</option>
+                                        </select>
+                                    ) : (
+                                        <select
+                                            className="ai-form-select"
+                                            value={source}
+                                            onChange={(e) => setSource(e.target.value)}
+                                        >
+                                            <option value="Mock Test Paper – Series I">Mock Test Paper – Series I</option>
+                                            <option value="Mock Test Paper – Series II">Mock Test Paper – Series II</option>
+                                            <option value="Revision Test Paper (RTP)">Revision Test Paper (RTP)</option>
+                                            <option value="Suggested Answers / Past Exam">Suggested Answers / Past Exam</option>
+                                            <option value="Study Material Practice Question">Study Material Practice Question</option>
+                                        </select>
+                                    )}
+                                </div>
+                            </>
+                        ) : (
+                            <div style={{
+                                padding: '0.9rem 1rem',
+                                borderRadius: '10px',
+                                background: '#ecfdf5',
+                                border: '1px solid #a7f3d0',
+                                color: '#065f46',
+                                marginBottom: '1rem',
+                                fontSize: '0.82rem',
+                                lineHeight: 1.5
+                            }}>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', fontWeight: 700, marginBottom: '0.35rem', color: '#047857' }}>
+                                    <Layers size={15} />
+                                    <span>Excel Auto Mode (No Changes Applied)</span>
+                                </div>
+                                <div>
+                                    <strong>Course Level, Paper, Chapter, Topic, Source, Month &amp; Year</strong> will be taken directly from your Excel file without any default override (e.g., CA Final stays CA Final).
+                                </div>
                             </div>
                         )}
-
-                        <div className="ai-form-group">
-                            <label className="ai-form-label">Exam Month & Year</label>
-                            <div style={{ display: 'grid', gridTemplateColumns: '1.2fr 1fr', gap: '0.5rem' }}>
-                                <input
-                                    type="text"
-                                    className="ai-form-input"
-                                    value={examSession}
-                                    onChange={(e) => setExamSession(e.target.value)}
-                                    placeholder="Month (e.g. May)"
-                                />
-                                <input
-                                    type="number"
-                                    className="ai-form-input"
-                                    value={examYear}
-                                    onChange={(e) => setExamYear(e.target.value)}
-                                    placeholder="2026"
-                                />
-                            </div>
-                        </div>
-
-                        <div className="ai-form-group">
-                            <label className="ai-form-label">Question Paper Source</label>
-                            {uploadMode === 'excel' ? (
-                                <select
-                                    className="ai-form-select"
-                                    value={excelSource}
-                                    onChange={(e) => setExcelSource(e.target.value)}
-                                >
-                                    <option value="">Use Excel Row SOURCE Column (Recommended)</option>
-                                    <option value="PYQ">PYQ</option>
-                                    <option value="Suggested Answers">Suggested Answers</option>
-                                    <option value="RTP">RTP</option>
-                                    <option value="MTP-01">MTP-01</option>
-                                    <option value="MTP-02">MTP-02</option>
-                                    <option value="Mock Test Paper – Series I">Mock Test Paper – Series I</option>
-                                    <option value="Mock Test Paper – Series II">Mock Test Paper – Series II</option>
-                                    <option value="Revision Test Paper (RTP)">Revision Test Paper (RTP)</option>
-                                    <option value="Suggested Answers / Past Exam">Suggested Answers / Past Exam</option>
-                                    <option value="Study Material Practice Question">Study Material Practice Question</option>
-                                </select>
-                            ) : (
-                                <select
-                                    className="ai-form-select"
-                                    value={source}
-                                    onChange={(e) => setSource(e.target.value)}
-                                >
-                                    <option value="Mock Test Paper – Series I">Mock Test Paper – Series I</option>
-                                    <option value="Mock Test Paper – Series II">Mock Test Paper – Series II</option>
-                                    <option value="Revision Test Paper (RTP)">Revision Test Paper (RTP)</option>
-                                    <option value="Suggested Answers / Past Exam">Suggested Answers / Past Exam</option>
-                                    <option value="Study Material Practice Question">Study Material Practice Question</option>
-                                </select>
-                            )}
-                        </div>
 
                         {/* Question Format Selector (MCQ Only / Which Type Selected) */}
                         <div className="ai-form-group">
@@ -4187,7 +4399,7 @@ export default function AdminAIQuestionImport() {
                                     onChange={(e) => setOverrideExcelClassification(e.target.checked)}
                                     style={{ marginTop: '2px' }}
                                 />
-                                <span>Override Excel classification/source columns with above selection (unchecked = fills blank Excel cells only)</span>
+                                <span>Manually override Excel columns (unchecked = keep Excel Level, Paper, Chapter, Source, Month &amp; Year as-is)</span>
                             </label>
                         )}
 
@@ -5074,7 +5286,7 @@ export default function AdminAIQuestionImport() {
                                                             style={{ maxWidth: '175px', background: '#eef2ff', color: '#3730a3', borderColor: '#c7d2fe' }}
                                                             title="Select Course Level"
                                                         >
-                                                            <option value="">{caLevel || '-- Select Level --'}</option>
+                                                            <option value="">{(currentQuestion as any)?.suggested_level_name || (activeBatch as any)?.ca_level || (activeJob as any)?.ca_level || '-- Select Level --'}</option>
                                                             {(levels || []).map((l: any) => (
                                                                 <option key={l.id} value={String(l.id)}>
                                                                     {l.name}
