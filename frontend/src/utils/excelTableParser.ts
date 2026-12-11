@@ -91,11 +91,18 @@ const COLUMN_ALIASES: Record<string, string[]> = {
 };
 
 function parsePipeLinesToTableClient(rawLines: string[]): ParsedAccountingTable | null {
+    const trimmedLines = rawLines.map((ln) => ln.trim()).filter(Boolean);
+    if (trimmedLines.length === 0) return null;
+
+    // Strip outer Markdown pipes (`| A | B |`) ONLY when the whole table uses outer borders,
+    // NOT when an individual body row merely starts & ends with empty cells (` | val | | `).
+    const useOuterBorders = trimmedLines.every(
+        (s) => s.startsWith('|') && s.endsWith('|') && (s.match(/\|/g) || []).length >= 2
+    );
+
     const cleanedLines: string[] = [];
-    for (const ln of rawLines) {
-        let s = ln.trim();
-        if (!s) continue;
-        if (s.startsWith('|') && s.endsWith('|') && (s.match(/\|/g) || []).length >= 2) {
+    for (let s of trimmedLines) {
+        if (useOuterBorders) {
             s = s.slice(1, -1).trim();
         }
         const cellsCheck = s.split('|').map((c) => c.trim());

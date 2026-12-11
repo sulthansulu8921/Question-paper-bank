@@ -16,6 +16,34 @@
   <script src="https://checkout.razorpay.com/v1/checkout.js"></script>
   <script src="https://accounts.google.com/gsi/client" async defer></script>
   <title>Qubook.in - Premium Entrance Exam Prep & AI Study Partner</title>
+  <script>
+    (function () {
+      try {
+        if ('serviceWorker' in navigator && window.caches) {
+          Promise.all([
+            navigator.serviceWorker.getRegistrations().then(function (regs) {
+              return Promise.all(regs.map(function (r) { return r.unregister(); })).then(function (results) {
+                return results.some(Boolean);
+              });
+            }),
+            caches.keys().then(function (keys) {
+              var workboxKeys = keys.filter(function (k) {
+                return k.indexOf('workbox') !== -1 || k.indexOf('precache') !== -1 || k.indexOf('vite-pwa') !== -1;
+              });
+              return Promise.all(workboxKeys.map(function (k) { return caches.delete(k); })).then(function () {
+                return workboxKeys.length > 0;
+              });
+            })
+          ]).then(function (res) {
+            if ((res[0] || res[1]) && !sessionStorage.getItem('qubook_sw_purged_v3')) {
+              sessionStorage.setItem('qubook_sw_purged_v3', '1');
+              window.location.reload();
+            }
+          }).catch(function () {});
+        }
+      } catch (e) {}
+    })();
+  </script>
 </head>
 
 <body>

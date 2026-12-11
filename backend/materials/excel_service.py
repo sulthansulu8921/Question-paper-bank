@@ -36,13 +36,20 @@ from master_data.models import (
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _parse_pipe_lines_to_table(raw_lines: List[str], row_num: int = 0, col_name: str = "Table") -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    trimmed_lines: List[str] = [ln.strip() for ln in raw_lines if ln and ln.strip()]
+    if not trimmed_lines:
+        return None, None
+
+    # Strip outer Markdown pipes (`| A | B |`) ONLY when the whole table uses outer borders,
+    # NOT when an individual body row merely starts & ends with empty cells (` | val | | `).
+    use_outer_borders = all(
+        s.startswith("|") and s.endswith("|") and s.count("|") >= 2
+        for s in trimmed_lines
+    )
+
     cleaned_lines: List[str] = []
-    for ln in raw_lines:
-        s = ln.strip()
-        if not s:
-            continue
-        # Strip outer markdown borders when symmetric (e.g. "| A | B |")
-        if s.startswith("|") and s.endswith("|") and s.count("|") >= 2:
+    for s in trimmed_lines:
+        if use_outer_borders:
             s = s[1:-1].strip()
         # Skip Markdown separator lines like "--- | :--- | ---: "
         cells_check = [c.strip() for c in s.split("|")]
@@ -58,23 +65,16 @@ def _parse_pipe_lines_to_table(raw_lines: List[str], row_num: int = 0, col_name:
     if not headers:
         return None, None
 
-    error_dict = None
     header_len = len(headers)
     norm_rows = []
     for r in grid[1:]:
-        if len(r) != header_len and not error_dict:
-            error_dict = {
-                "row": row_num,
-                "column": col_name,
-                "message": f"header has {header_len} columns but a row has {len(r)}"
-            }
         if len(r) < header_len:
             r = r + [""] * (header_len - len(r))
         elif len(r) > header_len:
             r = r[:header_len - 1] + [" | ".join(r[header_len - 1:])]
         norm_rows.append(r)
 
-    return {"headers": headers, "rows": norm_rows, "type": "cursor"}, error_dict
+    return {"headers": headers, "rows": norm_rows, "type": "cursor"}, None
 
 
 def _html_table_to_bracket_block(html_table: str) -> str:
