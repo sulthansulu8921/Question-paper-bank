@@ -138,15 +138,17 @@ export default function ExcelImportModal({ isOpen, onClose, onSuccess: _onSucces
 
         const formData = new FormData();
         formData.append('file', selectedFile);
-        if (icai.levelId) formData.append('level_id', icai.levelId);
-        if (icai.paperId) formData.append('paper_id', icai.paperId);
-        if (icai.chapterId) formData.append('chapter_id', icai.chapterId);
-        if (icai.topicId) formData.append('topic_id', icai.topicId);
-        if (source.trim()) formData.append('source', source.trim());
-        if (attempt) formData.append('exam_session', attempt);
-        if (year.trim()) formData.append('exam_year', year.trim());
+        if (overrideExcelCols) {
+            if (icai.levelId) formData.append('level_id', icai.levelId);
+            if (icai.paperId) formData.append('paper_id', icai.paperId);
+            if (icai.chapterId) formData.append('chapter_id', icai.chapterId);
+            if (icai.topicId) formData.append('topic_id', icai.topicId);
+            if (source.trim()) formData.append('source', source.trim());
+            if (attempt) formData.append('exam_session', attempt);
+            if (year.trim()) formData.append('exam_year', year.trim());
+            formData.append('override_classification', 'true');
+        }
         formData.append('target_question_type', modelType);
-        if (overrideExcelCols) formData.append('override_classification', 'true');
 
         try {
             const resp = await api.post('/materials/questions/import-excel-to-batch/', formData, {

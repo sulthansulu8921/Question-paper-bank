@@ -156,9 +156,10 @@ export function splitTextAndTablesClient(rawText: string, startOffset = 0): { cl
         working = working.replace(/<table\b[^>]*>[\s\S]*?<\/table>/gi, (m) => htmlTableToBracketBlockClient(m));
     }
 
-    // 2. Normalize closed [ TABLE ]...[/ TABLE(S) ] and symmetric [TABLE-N]...[/TABLE-N]
+    // 2. Normalize closed [ TABLE ]...[/ TABLE(S) ], symmetric [TABLE-N]...[/TABLE-N], and mismatched [TABLE-N]...[/TABLE]
     working = working.replace(/\[\s*TABLE\s*\]([\s\S]*?)\[\s*\/\s*TABLES?\s*\]/gi, (_m, inner) => `[TABLE]${inner}[/TABLE]`);
-    working = working.replace(/\[\s*TABLE([_-]\d+)\s*\]([\s\S]*?)\[\s*\/\s*TABLE\1\s*\]/gi, (_m, _num, inner) => `[TABLE]${inner}[/TABLE]`);
+    working = working.replace(/\[\s*TABLE([_-]?\d+)\s*\]([\s\S]*?)\[\s*\/\s*TABLE\1\s*\]/gi, (_m, _num, inner) => `[TABLE]${inner}[/TABLE]`);
+    working = working.replace(/\[\s*TABLE([_\s-]+\d+)\s*\]((?:(?!\[\s*TABLE\b)[\s\S])*?)\[\s*\/\s*TABLES?\s*\]/gi, (_m, _num, inner) => `[TABLE]${inner}[/TABLE]`);
 
     // 3. Close unclosed [TABLE] followed by pipe-delimited lines outside closed blocks
     if (/\[\s*TABLE\b/i.test(working)) {
@@ -329,6 +330,7 @@ async function readZipEntries(buffer: ArrayBuffer): Promise<Record<string, Uint8
 
 function decodeXmlEntities(str: string): string {
     return str
+        .replace(/_x000D_/gi, '')
         .replace(/&lt;/g, '<')
         .replace(/&gt;/g, '>')
         .replace(/&amp;/g, '&')
@@ -1038,7 +1040,7 @@ export function applyParsedExcelTablesToPayload(
                         q.scenario_table_data = row.contextTables;
                         hydratedCount++;
                     }
-                    if (!isScenario && (row.questionTables?.length || 0) > 0) {
+                    if ((row.questionTables?.length || 0) > 0 && (!isScenario || normKey(q.question_text) !== normKey(q.case_scenario_passage))) {
                         q.question_text = row.questionClean || q.question_text;
                         q.table_data = row.questionTables;
                         q.structured_table = row.questionTables;
@@ -1252,8 +1254,19 @@ export async function hydrateBatchPayloadFromExcelFile(
         return { hydratedCount: 0, totalTables: 0 };
     }
 
-    const payloadResp = await api.get(`/materials/import-batches/${batchId}/payload/`);
-    const existingPayload = payloadResp.data?.payload || payloadResp.data || {};
+    const payloadResp = await api.get(`/materials/import-batches/${batchId}/payload/`).catch(() => ({ data: {} }));
+    let existingPayload = payloadResp.data?.payload || payloadResp.data || {};
+    if (!existingPayload?.sections) {
+        const batchResp = await api.get(`/materials/import-batches/${batchId}/`).catch(() => ({ data: {} }));
+        const fullBatch = batchResp.data || {};
+        existingPayload = fullBatch.batch_payload || fullBatch.extracted_payload || {};
+        if (!existingPayload?.sections && fullBatch.jobs?.[0]?.id) {
+            const jobResp = await api.get(`/materials/import-jobs/${fullBatch.jobs[0].id}/`).catch(() => ({ data: {} }));
+            if (jobResp.data?.extracted_payload?.sections) {
+                existingPayload = jobResp.data.extracted_payload;
+            }
+        }
+    }
     const existingTables = countPayloadTables(existingPayload);
 
     const { updatedPayload, hydratedCount, totalTables } = applyParsedExcelTablesToPayload(existingPayload, rows, options);

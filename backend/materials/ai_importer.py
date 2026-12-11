@@ -2765,21 +2765,35 @@ def publish_approved_questions_to_database(job, approved_only=True):
         return []
 
     def merge_raw_bracket_tables(raw_text, existing_val):
-        if not raw_text or "[/TABLE]" not in raw_text.upper():
+        if not raw_text:
             return raw_text, existing_val
         from materials.excel_service import split_text_and_tables
         existing_list = normalize_tables_list(existing_val)
-        cleaned, new_tables, _ = split_text_and_tables(raw_text)
+
+        # Protect standalone pre-existing [TABLE-N] placeholders (unless acting as opening tag for [/TABLE])
+        preserved_tokens = []
+        def _hold_token(m):
+            preserved_tokens.append(m.group(0))
+            return f"__QBOOK_TBL_PH_{len(preserved_tokens) - 1}__"
+
+        masked_text = re.sub(
+            r"\[TABLE(?:[_-]\d+)?\](?!(?:(?!\[\s*TABLE\b).)*?\[\s*/\s*TABLE)",
+            _hold_token,
+            raw_text,
+            flags=re.S | re.I,
+        )
+
+        cleaned, new_tables, _ = split_text_and_tables(masked_text)
         if not new_tables:
             return raw_text, existing_val
-        # If text had no existing indexed placeholders, replace with new_tables; else re-index appended tables
-        if not existing_list:
-            return cleaned, new_tables
+
         offset = len(existing_list)
-        def shift_idx(m):
-            return f"[TABLE-{int(m.group(1)) + offset}]"
-        cleaned_shifted = re.sub(r"\[TABLE-(\d+)\]", shift_idx, cleaned)
-        return cleaned_shifted, existing_list + new_tables
+        if offset > 0:
+            cleaned = re.sub(r"\[TABLE-(\d+)\]", lambda m: f"[TABLE-{int(m.group(1)) + offset}]", cleaned)
+        for idx, tok in enumerate(preserved_tokens):
+            cleaned = cleaned.replace(f"__QBOOK_TBL_PH_{idx}__", tok)
+
+        return cleaned, existing_list + new_tables
 
     # Resolve fallback target subject
     fallback_subject = None
@@ -2811,9 +2825,11 @@ def publish_approved_questions_to_database(job, approved_only=True):
                     q_type = 'NORMAL'
 
                 marks = q.get("marks") or 10
-                official_ans = q.get("official_answer", {}) or q.get("matched_answer", {})
-                correct_ans = official_ans.get("answer_text", "") or official_ans.get("solution_text", "")
-                wn = official_ans.get("working_notes", "")
+                q_off = q.get("official_answer") or {}
+                q_matched = q.get("matched_answer") or {}
+                official_ans = q_off if (q_off.get("answer_text") or q_off.get("solution_text")) else q_matched
+                correct_ans = official_ans.get("answer_text", "") or official_ans.get("solution_text", "") or q_matched.get("answer_text", "") or q_matched.get("solution_text", "")
+                wn = official_ans.get("working_notes", "") or q_matched.get("working_notes", "")
                 if wn and wn not in correct_ans:
                     correct_ans = f"{correct_ans}\n\nWORKING NOTES:\n{wn}".strip()
 
@@ -2824,7 +2840,10 @@ def publish_approved_questions_to_database(job, approved_only=True):
                 else:
                     q_text, raw_q_tbl = merge_raw_bracket_tables(q_text, raw_q_tbl)
 
-                raw_ans_tbl = official_ans.get("answer_table_data") or official_ans.get("structured_table")
+                raw_ans_tbl = (
+                    q_matched.get("answer_table_data") or q_matched.get("structured_table") or q_matched.get("table_data")
+                    or q_off.get("answer_table_data") or q_off.get("structured_table") or q_off.get("table_data")
+                )
                 correct_ans, raw_ans_tbl = merge_raw_bracket_tables(correct_ans, raw_ans_tbl)
 
                 table_json = serialize_table_json(raw_q_tbl)
@@ -2986,7 +3005,7 @@ def publish_approved_questions_to_database(job, approved_only=True):
 
                 # Reset and recreate SubQuestions
                 db_q.parts.all().delete()
-                subqs = q.get("subquestions", [])
+                subqs = q.get("subquestions") or q.get("sub_questions") or []
                 if subqs:
                     for sq in subqs:
                         sq_id = sq.get("identifier", "(a)")
@@ -2996,15 +3015,20 @@ def publish_approved_questions_to_database(job, approved_only=True):
                         sq_text = sq.get("question_text", "")
                         sq_marks = sq.get("marks") or 2
                         sq_type = "MCQ" if (sq.get("question_type") == "MCQ" or sq.get("options")) else "NORMAL"
-                        sq_ans = sq.get("official_answer", {}) or sq.get("matched_answer", {})
-                        sq_ans_text = sq_ans.get("answer_text", "") or sq_ans.get("solution_text", "")
-                        sq_wn = sq_ans.get("working_notes", "")
+                        sq_off = sq.get("official_answer") or {}
+                        sq_matched = sq.get("matched_answer") or {}
+                        sq_ans = sq_off if (sq_off.get("answer_text") or sq_off.get("solution_text")) else sq_matched
+                        sq_ans_text = sq_ans.get("answer_text", "") or sq_ans.get("solution_text", "") or sq_matched.get("answer_text", "") or sq_matched.get("solution_text", "")
+                        sq_wn = sq_ans.get("working_notes", "") or sq_matched.get("working_notes", "")
                         if sq_wn and sq_wn not in sq_ans_text:
                             sq_ans_text = f"{sq_ans_text}\n\nWORKING NOTES:\n{sq_wn}".strip()
 
                         sq_raw_tbl = sq.get("table_data") or sq.get("structured_table")
                         sq_text, sq_raw_tbl = merge_raw_bracket_tables(sq_text, sq_raw_tbl)
-                        sq_raw_ans_tbl = sq_ans.get("answer_table_data") or sq_ans.get("structured_table")
+                        sq_raw_ans_tbl = (
+                            sq_matched.get("answer_table_data") or sq_matched.get("structured_table") or sq_matched.get("table_data")
+                            or sq_off.get("answer_table_data") or sq_off.get("structured_table") or sq_off.get("table_data")
+                        )
                         sq_ans_text, sq_raw_ans_tbl = merge_raw_bracket_tables(sq_ans_text, sq_raw_ans_tbl)
 
                         sub_q = SubQuestion.objects.create(

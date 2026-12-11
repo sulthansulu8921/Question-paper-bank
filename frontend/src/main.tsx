@@ -7,30 +7,35 @@ import { HelmetProvider } from 'react-helmet-async'
 
 const queryClient = new QueryClient()
 
-// Auto update PWA / Service Worker so users don't get stuck on stale cached versions
+// Purge any legacy PWA / Workbox service worker & precaches so browsers always run the latest deployment
 if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
-  let refreshing = false;
-  navigator.serviceWorker.addEventListener('controllerchange', () => {
-    if (!refreshing) {
-      refreshing = true;
-      window.location.reload();
-    }
-  });
-
-  const checkUpdates = () => {
-    navigator.serviceWorker.getRegistrations().then(registrations => {
+  (async () => {
+    try {
+      const registrations = await navigator.serviceWorker.getRegistrations();
+      const hadController = Boolean(navigator.serviceWorker.controller);
+      let removedAny = false;
       for (const reg of registrations) {
-        reg.update();
+        const scriptUrl = reg.active?.scriptURL || reg.waiting?.scriptURL || reg.installing?.scriptURL || '';
+        if (scriptUrl) {
+          const ok = await reg.unregister();
+          if (ok) removedAny = true;
+        }
       }
-    }).catch(() => {});
-  };
-
-  window.addEventListener('load', checkUpdates);
-  document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible') {
-      checkUpdates();
+      if ('caches' in window) {
+        const keys = await caches.keys();
+        for (const k of keys) {
+          await caches.delete(k);
+          removedAny = true;
+        }
+      }
+      if ((removedAny || hadController) && !sessionStorage.getItem('qubook_sw_purged_v2')) {
+        sessionStorage.setItem('qubook_sw_purged_v2', '1');
+        window.location.reload();
+      }
+    } catch {
+      // Ignore SW cleanup errors
     }
-  });
+  })();
 }
 
 ReactDOM.createRoot(document.getElementById('root') as HTMLElement).render(

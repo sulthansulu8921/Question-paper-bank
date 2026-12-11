@@ -109,9 +109,10 @@ def split_text_and_tables(cell: str, row_num: int = 0, col_name: str = "Table") 
     if re.search(r"<table\b", cell_str, flags=re.I):
         cell_str = re.sub(r"<table\b[^>]*>.*?</table>", lambda m: _html_table_to_bracket_block(m.group(0)), cell_str, flags=re.S | re.I)
 
-    # 2. Normalize closed [ TABLE ]...[/ TABLE(S) ] and symmetric [TABLE-N]...[/TABLE-N] tags without swallowing [TABLE-1] placeholders
+    # 2. Normalize closed [ TABLE ]...[/ TABLE(S) ], symmetric [TABLE-N]...[/TABLE-N], and mismatched [TABLE-N]...[/TABLE] without swallowing outer placeholders
     cell_str = re.sub(r"\[\s*TABLE\s*\](.*?)\[\s*/\s*TABLES?\s*\]", lambda m: f"[TABLE]{m.group(1)}[/TABLE]", cell_str, flags=re.S | re.I)
-    cell_str = re.sub(r"\[\s*TABLE([_-]\d+)\s*\](.*?)\[\s*/\s*TABLE\1\s*\]", lambda m: f"[TABLE]{m.group(2)}[/TABLE]", cell_str, flags=re.S | re.I)
+    cell_str = re.sub(r"\[\s*TABLE([_-]?\d+)\s*\](.*?)\[\s*/\s*TABLE\1\s*\]", lambda m: f"[TABLE]{m.group(2)}[/TABLE]", cell_str, flags=re.S | re.I)
+    cell_str = re.sub(r"\[\s*TABLE([_\s-]+\d+)\s*\]((?:(?!\[\s*TABLE\b).)*?)\[\s*/\s*TABLES?\s*\]", lambda m: f"[TABLE]{m.group(2)}[/TABLE]", cell_str, flags=re.S | re.I)
 
     # 3. Extract pipe lines immediately after an unclosed [TABLE] tag
     def _close_unclosed_table(txt: str) -> str:
