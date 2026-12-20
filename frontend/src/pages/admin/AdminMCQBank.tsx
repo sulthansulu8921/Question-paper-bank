@@ -7,6 +7,7 @@ import {
     CheckCircle, XCircle, Loader2, Eye, EyeOff, BookOpen, Layers, Target
 } from 'lucide-react';
 import ICAICascadeSelector, { type ICAISelection } from '@/components/admin/ICAICascadeSelector';
+import { fetchAllPaginated } from '@/utils/fetchAllPaginated';
 
 const DIFFICULTIES = [
     { value: 'EASY', label: 'Easy', color: '#10b981', bg: '#dcfce7' },
@@ -36,7 +37,7 @@ export default function AdminMCQBank() {
     const [page, setPage] = useState(1);
     const [expandedId, setExpandedId] = useState<number | null>(null);
     const [sortKey, setSortKey] = useState('id');
-    const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
+    const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
     const PAGE_SIZE = 25;
 
     const [icaiFilter, setIcaiFilter] = useState<ICAISelection>({
@@ -52,12 +53,12 @@ export default function AdminMCQBank() {
             const params = new URLSearchParams();
             params.append('question_type', 'MCQ');
             params.append('page_size', '1000');
+            params.append('ordering', 'id');
             if (icaiFilter.levelId) params.append('level_id', icaiFilter.levelId);
             if (icaiFilter.paperId) params.append('paper_id', icaiFilter.paperId);
             if (icaiFilter.chapterId) params.append('chapter_id', icaiFilter.chapterId);
             if (icaiFilter.topicId) params.append('icai_topic_id', icaiFilter.topicId);
-            const res = await api.get(`/materials/subjective-questions/?${params.toString()}`);
-            return Array.isArray(res.data) ? res.data : (res.data.results ?? []);
+            return fetchAllPaginated(`/materials/subjective-questions/?${params.toString()}`);
         }
     });
 
@@ -75,6 +76,7 @@ export default function AdminMCQBank() {
     const [selected, setSelected] = useState<number[]>([]);
 
     const toggleSort = (key: string) => {
+        setPage(1);
         if (sortKey === key) setSortDir(d => d === 'asc' ? 'desc' : 'asc');
         else { setSortKey(key); setSortDir('asc'); }
     };
@@ -105,8 +107,14 @@ export default function AdminMCQBank() {
         if (filterStatus) list = list.filter(q => q.status === filterStatus);
         list.sort((a, b) => {
             const av = a[sortKey] ?? ''; const bv = b[sortKey] ?? '';
+            if (sortKey === 'id') {
+                const an = Number(av);
+                const bn = Number(bv);
+                if (!Number.isNaN(an) && !Number.isNaN(bn)) return sortDir === 'asc' ? an - bn : bn - an;
+            }
             if (typeof av === 'number' && typeof bv === 'number') return sortDir === 'asc' ? av - bv : bv - av;
-            return sortDir === 'asc' ? String(av).localeCompare(String(bv)) : String(bv).localeCompare(String(av));
+            const cmp = sortDir === 'asc' ? String(av).localeCompare(String(bv)) : String(bv).localeCompare(String(av));
+            return cmp !== 0 ? cmp : (Number(a.id) - Number(b.id));
         });
         return list;
     }, [questions, search, filterDiff, filterStatus, sortKey, sortDir, icaiFilter]);

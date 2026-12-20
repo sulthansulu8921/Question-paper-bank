@@ -5,6 +5,7 @@ import { Plus, Edit, Trash2, Search, Loader2, Save, Play } from 'lucide-react';
 import AdminModal from '@/components/admin/AdminModal';
 import AdminConfirmModal from '@/components/admin/AdminConfirmModal';
 import { useAdminToast, getApiErrorMessage } from '@/components/admin/useAdminToast';
+import { fetchAllPaginated } from '@/utils/fetchAllPaginated';
 import '@/styles/admin/QuestionManagement.css';
 
 const emptyForm = {
@@ -44,10 +45,7 @@ export default function AdminMockTestManager() {
 
     const { data: mcqs = [], isLoading: mcqsLoading } = useQuery({
         queryKey: ['admin-active-mcqs'],
-        queryFn: async () => {
-            const res = await api.get('/materials/subjective-questions/?question_type=MCQ&page_size=1000');
-            return Array.isArray(res.data) ? res.data : (res.data.results ?? []);
-        }
+        queryFn: () => fetchAllPaginated('/materials/subjective-questions/?question_type=MCQ&page_size=1000&ordering=id'),
     });
 
     const { data: tree = [] } = useQuery({

@@ -3,6 +3,7 @@ import { useQuery } from '@tanstack/react-query';
 import api from '@/api/axios';
 import { Calendar, Download, Loader2, TrendingUp, Star, FileText, PieChart, BarChart3, Activity, ShieldAlert, Award, User } from 'lucide-react';
 import { motion } from 'framer-motion';
+import { fetchAllPaginated } from '@/utils/fetchAllPaginated';
 import '@/styles/admin/Analytics.css';
 
 const AdminAnalytics = () => {
@@ -16,11 +17,8 @@ const AdminAnalytics = () => {
     });
 
     const { data: questions = [] } = useQuery({
-        queryKey: ['admin-questions'],
-        queryFn: async () => {
-            const res = (await api.get('/materials/subjective-questions/?page_size=1000')).data;
-            return Array.isArray(res) ? res : (res.results ?? []);
-        },
+        queryKey: ['admin-questions-all'],
+        queryFn: () => fetchAllPaginated('/materials/subjective-questions/?page_size=1000&ordering=id'),
     });
 
     // Assessment Stats

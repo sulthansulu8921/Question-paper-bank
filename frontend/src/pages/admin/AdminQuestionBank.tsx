@@ -9,6 +9,7 @@ import {
 import { Link } from 'react-router-dom';
 import ICAICascadeSelector, { type ICAISelection } from '@/components/admin/ICAICascadeSelector';
 import ExcelImportModal from '@/components/admin/ExcelImportModal';
+import { fetchAllPaginated } from '@/utils/fetchAllPaginated';
 import '@/styles/admin/QuestionManagement.css';
 
 interface DeleteModalState {
@@ -65,7 +66,7 @@ export default function AdminQuestionBank() {
     const [importantOnly, setImportantOnly] = useState(false);
     const [showFilters, setShowFilters] = useState(false);
     const [sortKey, setSortKey] = useState('id');
-    const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
+    const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
 
     const [icaiFilter, setIcaiFilter] = useState<ICAISelection>({
         levelId: '',
@@ -93,13 +94,13 @@ export default function AdminQuestionBank() {
         queryFn: async () => {
             const params = new URLSearchParams();
             params.append('page_size', '1000');
+            params.append('ordering', 'id');
             if (icaiFilter.levelId) params.append('level_id', icaiFilter.levelId);
             if (icaiFilter.paperId) params.append('paper_id', icaiFilter.paperId);
             if (icaiFilter.chapterId) params.append('chapter_id', icaiFilter.chapterId);
             if (icaiFilter.topicId) params.append('icai_topic_id', icaiFilter.topicId);
-            
-            const res = (await api.get(`/materials/subjective-questions/?${params.toString()}`)).data;
-            return Array.isArray(res) ? res : (res.results ?? []);
+
+            return fetchAllPaginated(`/materials/subjective-questions/?${params.toString()}`);
         }
     });
 
@@ -117,6 +118,7 @@ export default function AdminQuestionBank() {
     }, [questions]);
 
     const toggleSort = (key: string) => {
+        setCurrentPage(1);
         if (sortKey === key) setSortDir(d => d === 'asc' ? 'desc' : 'asc');
         else { setSortKey(key); setSortDir('asc'); }
     };
@@ -162,16 +164,23 @@ export default function AdminQuestionBank() {
             } else if (sortKey === 'subject_name') {
                 av = a.icai_paper_name || a.subject_name || '';
                 bv = b.icai_paper_name || b.subject_name || '';
+            } else if (sortKey === 'id') {
+                const an = Number(av);
+                const bn = Number(bv);
+                if (!Number.isNaN(an) && !Number.isNaN(bn)) {
+                    return sortDir === 'asc' ? an - bn : bn - an;
+                }
             }
             if (typeof av === 'number' && typeof bv === 'number') return sortDir === 'asc' ? av - bv : bv - av;
-            return sortDir === 'asc' ? String(av).localeCompare(String(bv)) : String(bv).localeCompare(String(av));
+            const cmp = sortDir === 'asc' ? String(av).localeCompare(String(bv)) : String(bv).localeCompare(String(av));
+            return cmp !== 0 ? cmp : (Number(a.id) - Number(b.id));
         });
         return list;
     }, [questions, searchQuery, filterSource, filterAttempt, filterYear, filterStatus, importantOnly, sortKey, sortDir, icaiFilter]);
 
     useEffect(() => {
         setCurrentPage(1);
-    }, [filtered.length]);
+    }, [filtered.length, sortKey, sortDir]);
 
     const totalPages = Math.ceil(filtered.length / ITEMS_PER_PAGE);
     
@@ -549,9 +558,22 @@ export default function AdminQuestionBank() {
                                         title="Select all on this page"
                                     />
                                 </th>
-                                <th onClick={() => toggleSort('id')}>ID <SortIcon col="id" /></th>
-                                <th onClick={() => toggleSort('course_name')}>Course <SortIcon col="course_name" /></th>
-                                <th onClick={() => toggleSort('subject_name')}>Subject <SortIcon col="subject_name" /></th>
+                                {[
+                                    ['id', 'ID'],
+                                    ['course_name', 'Course'],
+                                    ['subject_name', 'Subject'],
+                                ].map(([key, label]) => (
+                                    <th
+                                        key={key}
+                                        onClick={() => toggleSort(key)}
+                                        style={{ cursor: 'pointer', userSelect: 'none' }}
+                                    >
+                                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                                            {label}
+                                            <SortIcon col={key} />
+                                        </span>
+                                    </th>
+                                ))}
                                 <th>Source</th>
                                 <th>Attempt</th>
                                 <th>Year</th>

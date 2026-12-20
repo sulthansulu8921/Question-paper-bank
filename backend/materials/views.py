@@ -161,7 +161,17 @@ class SubjectiveQuestionViewSet(viewsets.ModelViewSet):
                 Q(tags__icontains=search)
             )
 
-        return queryset.order_by('topic__order', 'id')
+        ordering_param = (params.get('ordering') or '').strip()
+        allowed_orderings = {
+            'id': ('id',),
+            '-id': ('-id',),
+            'created_at': ('created_at', 'id'),
+            '-created_at': ('-created_at', '-id'),
+            'topic__order': ('topic__order', 'id'),
+            '-topic__order': ('-topic__order', 'id'),
+        }
+        order_fields = allowed_orderings.get(ordering_param, ('topic__order', 'id'))
+        return queryset.order_by(*order_fields)
 
     def _get_access_limit(self, request):
         """
